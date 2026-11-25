@@ -1,0 +1,2 @@
+{"run":"legacy-run-1","kind":"run_created","unix_ms":1704067200000,"payload":{"definition":"legacy-release","version":1}}
+{"run":"legacy-run-1","kind":"step_succeeded","step":"prepare","attempt":"legacy-attempt-1","unix_ms":1704067201000,"payload":{"path":"release/manifest.txt","digest":"9f86d081884c7d659a2feaa0c55ad015"}}

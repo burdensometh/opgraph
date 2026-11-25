@@ -1,0 +1,14 @@
+{
+  "run_id": "demo-001",
+  "execute": true,
+  "definition": {
+    "id": "release-assets",
+    "version": 1,
+    "steps": [
+      {"id": "prepare", "operation": {"kind": "write_file", "path": "release/manifest.txt", "content": "version=1\n"}},
+      {"id": "ledger", "depends_on": ["prepare"], "operation": {"kind": "append_file", "path": "release/ledger.log", "content": "manifest prepared\n"}},
+      {"id": "announce", "depends_on": ["ledger"], "operation": {"kind": "synthesize", "content": "release announcement accepted"}},
+      {"id": "independent-audit", "operation": {"kind": "write_file", "path": "audit/demo-001.txt", "content": "audit branch\n"}}
+    ]
+  }
+}
