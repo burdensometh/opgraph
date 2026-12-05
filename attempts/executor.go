@@ -87,14 +87,28 @@ func NewExecutor(root string, store *artifacts.Store, faults FaultInjector) (*Ex
 }
 
 func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpec, attemptID string) (model.Binding, error) {
+	return e.ExecuteTenant(model.DefaultTenant, ctx, runID, step, attemptID)
+}
+
+// ExecuteTenant runs an attempt inside a tenant boundary. Every persisted
+// receipt and produced binding carries the tenant, and all file effects resolve
+// beneath that tenant's private resource namespace.
+func (e *Executor) ExecuteTenant(tenant string, ctx context.Context, runID string, step model.StepSpec, attemptID string) (model.Binding, error) {
+	tenant = model.NormalizeTenant(tenant)
+	if err := model.ValidateTenant(tenant); err != nil {
+		return model.Binding{}, err
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return model.Binding{}, err
 	}
-	if record, err := e.Probe(runID, attemptID); err == nil {
+	if record, err := e.ProbeTenant(tenant, runID, attemptID); err == nil {
 		if record.StepID != step.ID {
 			return model.Binding{}, ErrAttemptConflict
+		}
+		if !model.SameTenant(record.TenantID, tenant) {
+			return model.Binding{}, fmt.Errorf("%w: attempt %s belongs to another tenant", model.ErrCrossTenant, attemptID)
 		}
 		if record.Binding == nil {
 			return model.Binding{}, errors.New(record.Error)
@@ -102,13 +116,13 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 		return *record.Binding, nil
 	}
 	started := time.Now().UTC()
-	record := model.AttemptRecord{ID: attemptID, RunID: runID, StepID: step.ID, Status: model.StepRunning, StartedAt: started}
+	record := model.AttemptRecord{ID: attemptID, TenantID: tenant, RunID: runID, StepID: step.ID, Status: model.StepRunning, StartedAt: started}
 	if err := e.faults.Check(runID, step.ID, BeforeEffect); err != nil {
 		record.Status, record.Error, record.EndedAt = model.StepFailed, err.Error(), time.Now().UTC()
 		_ = e.save(record)
 		return model.Binding{}, err
 	}
-	binding, err := e.apply(step.Operation, runID, step.ID, attemptID)
+	binding, err := e.apply(tenant, step.Operation, runID, step.ID, attemptID)
 	if err != nil {
 		record.Status, record.Error, record.EndedAt = model.StepFailed, err.Error(), time.Now().UTC()
 		_ = e.save(record)
@@ -128,7 +142,11 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 }
 
 func (e *Executor) Probe(runID, attemptID string) (model.AttemptRecord, error) {
-	b, err := os.ReadFile(e.receiptPath(runID, attemptID))
+	return e.ProbeTenant(model.DefaultTenant, runID, attemptID)
+}
+
+func (e *Executor) ProbeTenant(tenant, runID, attemptID string) (model.AttemptRecord, error) {
+	b, err := os.ReadFile(e.receiptPathFor(tenant, runID, attemptID))
 	if err != nil {
 		return model.AttemptRecord{}, err
 	}
@@ -139,11 +157,12 @@ func (e *Executor) Probe(runID, attemptID string) (model.AttemptRecord, error) {
 	return record, nil
 }
 
-func (e *Executor) apply(op model.Operation, runID, stepID, attemptID string) (model.Binding, error) {
+func (e *Executor) apply(tenant string, op model.Operation, runID, stepID, attemptID string) (model.Binding, error) {
 	now := time.Now().UTC()
+	tenant = model.NormalizeTenant(tenant)
 	switch op.Kind {
 	case "write_file":
-		abs, err := e.store.Resolve(op.Path)
+		abs, err := e.store.ResolveFor(tenant, op.Path)
 		if err != nil {
 			return model.Binding{}, err
 		}
@@ -169,9 +188,9 @@ func (e *Executor) apply(op model.Operation, runID, stepID, attemptID string) (m
 		if err != nil {
 			return model.Binding{}, err
 		}
-		return model.Binding{RunID: runID, StepID: stepID, AttemptID: attemptID, Path: op.Path, Digest: digest, Size: size, Mode: model.CompensateDelete, CreatedAt: now}, nil
+		return model.Binding{TenantID: tenant, RunID: runID, StepID: stepID, AttemptID: attemptID, Path: op.Path, Digest: digest, Size: size, Mode: model.CompensateDelete, CreatedAt: now}, nil
 	case "append_file":
-		abs, err := e.store.Resolve(op.Path)
+		abs, err := e.store.ResolveFor(tenant, op.Path)
 		if err != nil {
 			return model.Binding{}, err
 		}
@@ -207,10 +226,10 @@ func (e *Executor) apply(op model.Operation, runID, stepID, attemptID string) (m
 		if err != nil {
 			return model.Binding{}, err
 		}
-		return model.Binding{RunID: runID, StepID: stepID, AttemptID: attemptID, Path: op.Path, Digest: digest, Size: size, OriginalSize: originalSize, OriginalHash: originalHash, Mode: model.CompensateTruncate, CreatedAt: now}, nil
+		return model.Binding{TenantID: tenant, RunID: runID, StepID: stepID, AttemptID: attemptID, Path: op.Path, Digest: digest, Size: size, OriginalSize: originalSize, OriginalHash: originalHash, Mode: model.CompensateTruncate, CreatedAt: now}, nil
 	case "synthesize":
 		sum := sha256.Sum256([]byte(op.Content))
-		return model.Binding{RunID: runID, StepID: stepID, AttemptID: attemptID, Path: "synthetic://" + stepID, Digest: hex.EncodeToString(sum[:]), Size: int64(len(op.Content)), Mode: model.CompensateSemantic, CreatedAt: now}, nil
+		return model.Binding{TenantID: tenant, RunID: runID, StepID: stepID, AttemptID: attemptID, Path: "synthetic://" + stepID, Digest: hex.EncodeToString(sum[:]), Size: int64(len(op.Content)), Mode: model.CompensateSemantic, CreatedAt: now}, nil
 	default:
 		return model.Binding{}, fmt.Errorf("unsupported operation %q", op.Kind)
 	}
@@ -221,7 +240,7 @@ func (e *Executor) save(record model.AttemptRecord) error {
 	if err != nil {
 		return err
 	}
-	path := e.receiptPath(record.RunID, record.ID)
+	path := e.receiptPathFor(record.TenantID, record.RunID, record.ID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -244,6 +263,10 @@ func (e *Executor) save(record model.AttemptRecord) error {
 }
 
 func (e *Executor) receiptPath(runID, attemptID string) string {
+	return e.receiptPathFor(model.DefaultTenant, runID, attemptID)
+}
+
+func (e *Executor) receiptPathFor(tenant, runID, attemptID string) string {
 	clean := func(v string) string {
 		var b strings.Builder
 		for _, r := range v {
@@ -255,5 +278,9 @@ func (e *Executor) receiptPath(runID, attemptID string) string {
 		}
 		return b.String()
 	}
-	return filepath.Join(e.receiptRoot, clean(runID), clean(attemptID)+".json")
+	t := model.NormalizeTenant(tenant)
+	if t == model.DefaultTenant {
+		return filepath.Join(e.receiptRoot, clean(runID), clean(attemptID)+".json")
+	}
+	return filepath.Join(e.receiptRoot, "tenants", clean(t), clean(runID), clean(attemptID)+".json")
 }

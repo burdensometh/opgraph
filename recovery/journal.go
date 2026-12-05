@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"opgraph/model"
 )
 
 var (
@@ -23,6 +25,7 @@ var (
 
 type Event struct {
 	Seq       uint64          `json:"seq"`
+	TenantID  string          `json:"tenant_id,omitempty"`
 	RunID     string          `json:"run_id"`
 	Type      string          `json:"type"`
 	StepID    string          `json:"step_id,omitempty"`
@@ -48,14 +51,38 @@ func NewJournal(root string) (*Journal, error) {
 	return &Journal{root: root}, nil
 }
 
-func (j *Journal) Root() string               { return j.root }
-func (j *Journal) RunDir(runID string) string { return filepath.Join(j.root, "runs", safeName(runID)) }
-func (j *Journal) EventPath(runID string) string {
-	return filepath.Join(j.RunDir(runID), "events.jsonl")
+func (j *Journal) Root() string { return j.root }
+
+// runDirFor resolves the durable directory of a run inside a tenant boundary.
+// The default/empty tenant keeps the historical layout state/runs/<run> so
+// existing data and callers remain compatible; every named tenant gets its
+// own subtree state/tenants/<tenant>/runs/<run>.
+func runDirFor(root, tenant, runID string) string {
+	t := model.NormalizeTenant(tenant)
+	if t == model.DefaultTenant {
+		return filepath.Join(root, "runs", safeName(runID))
+	}
+	return filepath.Join(root, "tenants", safeName(t), "runs", safeName(runID))
+}
+
+func (j *Journal) RunDir(runID string) string { return j.RunDirFor("", runID) }
+
+func (j *Journal) RunDirFor(tenant, runID string) string {
+	return runDirFor(j.root, tenant, runID)
+}
+
+func (j *Journal) EventPath(runID string) string { return j.EventPathFor("", runID) }
+
+func (j *Journal) EventPathFor(tenant, runID string) string {
+	return filepath.Join(j.RunDirFor(tenant, runID), "events.jsonl")
 }
 
 func (j *Journal) SaveDefinition(runID string, snapshot []byte) error {
-	dir := j.RunDir(runID)
+	return j.SaveDefinitionFor("", runID, snapshot)
+}
+
+func (j *Journal) SaveDefinitionFor(tenant, runID string, snapshot []byte) error {
+	dir := j.RunDirFor(tenant, runID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -64,20 +91,35 @@ func (j *Journal) SaveDefinition(runID string, snapshot []byte) error {
 }
 
 func (j *Journal) LoadDefinition(runID string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(j.RunDir(runID), "definition.json"))
+	return j.LoadDefinitionFor("", runID)
+}
+
+func (j *Journal) LoadDefinitionFor(tenant, runID string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(j.RunDirFor(tenant, runID), "definition.json"))
 }
 
 func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event, error) {
+	return j.AppendTenant("", runID, typ, stepID, attemptID, data)
+}
+
+// AppendTenant appends a hash-chained event inside the given tenant boundary.
+// The tenant is recorded in the event and covered by the chain hash.
+func (j *Journal) AppendTenant(tenant, runID, typ, stepID, attemptID string, data any) (Event, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if strings.TrimSpace(runID) == "" || strings.TrimSpace(typ) == "" {
 		return Event{}, errors.New("run id and event type are required")
 	}
-	dir := j.RunDir(runID)
+	tenant = model.NormalizeTenant(tenant)
+	if err := model.ValidateTenant(tenant); err != nil {
+		return Event{}, err
+	}
+	dir := j.RunDirFor(tenant, runID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Event{}, err
 	}
-	events, err := j.replayUnlocked(runID, true)
+	eventPath := j.EventPathFor(tenant, runID)
+	events, err := j.replayPath(eventPath, runID, true)
 	if err != nil && !errors.Is(err, ErrTruncatedTail) {
 		return Event{}, err
 	}
@@ -89,13 +131,13 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 	if err != nil {
 		return Event{}, err
 	}
-	e := Event{Seq: uint64(len(events) + 1), RunID: runID, Type: typ, StepID: stepID, AttemptID: attemptID, At: time.Now().UTC(), Data: raw, PrevHash: prev}
+	e := Event{Seq: uint64(len(events) + 1), TenantID: tenant, RunID: runID, Type: typ, StepID: stepID, AttemptID: attemptID, At: time.Now().UTC(), Data: raw, PrevHash: prev}
 	e.Hash = hashEvent(e)
 	line, err := json.Marshal(e)
 	if err != nil {
 		return Event{}, err
 	}
-	f, err := os.OpenFile(j.EventPath(runID), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(eventPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return Event{}, err
 	}
@@ -113,13 +155,17 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 }
 
 func (j *Journal) Replay(runID string) ([]Event, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.replayUnlocked(runID, false)
+	return j.ReplayTenant("", runID)
 }
 
-func (j *Journal) replayUnlocked(runID string, allowTail bool) ([]Event, error) {
-	f, err := os.Open(j.EventPath(runID))
+func (j *Journal) ReplayTenant(tenant, runID string) ([]Event, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.replayPath(j.EventPathFor(tenant, runID), runID, false)
+}
+
+func (j *Journal) replayPath(eventPath, runID string, _ bool) ([]Event, error) {
+	f, err := os.Open(eventPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -143,9 +189,6 @@ func (j *Journal) replayUnlocked(runID string, allowTail bool) ([]Event, error) 
 		var e Event
 		if err := json.Unmarshal(line, &e); err != nil || !complete {
 			if readErr == io.EOF {
-				if allowTail {
-					return result, ErrTruncatedTail
-				}
 				return result, ErrTruncatedTail
 			}
 			return nil, fmt.Errorf("%w at record %d", ErrCorruptJournal, len(result)+1)

@@ -53,12 +53,25 @@ func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string 
 }
 
 func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error) {
+	return m.ApplyFor(model.NormalizeTenant(binding.TenantID), binding)
+}
+
+// ApplyFor compensates a binding only when the acting tenant owns it. The
+// ownership check and the idempotent receipt lookup both happen before any
+// filesystem effect, so a cross-tenant reference is rejected with
+// model.ErrCrossTenant and cannot delete or truncate another tenant's resource.
+func (m *Manager) ApplyFor(tenant string, binding model.Binding) (model.CompensationReceipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if existing, err := m.Get(binding.RunID, binding.AttemptID); err == nil {
+	tenant = model.NormalizeTenant(tenant)
+	binding.TenantID = model.NormalizeTenant(binding.TenantID)
+	if err := artifacts.AssertOwned(binding, tenant); err != nil {
+		return model.CompensationReceipt{}, err
+	}
+	if existing, err := m.GetFor(tenant, binding.RunID, binding.AttemptID); err == nil {
 		return existing, nil
 	}
-	receipt := model.CompensationReceipt{RunID: binding.RunID, StepID: binding.StepID, AttemptID: binding.AttemptID, Mode: binding.Mode, BeforeHash: binding.Digest, CreatedAt: time.Now().UTC()}
+	receipt := model.CompensationReceipt{TenantID: tenant, RunID: binding.RunID, StepID: binding.StepID, AttemptID: binding.AttemptID, Mode: binding.Mode, BeforeHash: binding.Digest, CreatedAt: time.Now().UTC()}
 	switch binding.Mode {
 	case model.CompensateDelete:
 		if _, _, err := m.store.VerifyCurrent(binding); err != nil {
@@ -67,7 +80,7 @@ func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error
 			_ = m.save(receipt)
 			return receipt, ErrManualResolution
 		}
-		path, err := m.store.Resolve(binding.Path)
+		path, err := m.store.ResolveFor(binding.TenantID, binding.Path)
 		if err != nil {
 			return receipt, err
 		}
@@ -83,7 +96,7 @@ func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error
 			_ = m.save(receipt)
 			return receipt, ErrManualResolution
 		}
-		path, err := m.store.Resolve(binding.Path)
+		path, err := m.store.ResolveFor(binding.TenantID, binding.Path)
 		if err != nil {
 			return receipt, err
 		}
@@ -116,7 +129,11 @@ func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error
 }
 
 func (m *Manager) Get(runID, attemptID string) (model.CompensationReceipt, error) {
-	b, err := os.ReadFile(m.path(runID, attemptID))
+	return m.GetFor(model.DefaultTenant, runID, attemptID)
+}
+
+func (m *Manager) GetFor(tenant, runID, attemptID string) (model.CompensationReceipt, error) {
+	b, err := os.ReadFile(m.pathFor(tenant, runID, attemptID))
 	if err != nil {
 		return model.CompensationReceipt{}, err
 	}
@@ -124,11 +141,18 @@ func (m *Manager) Get(runID, attemptID string) (model.CompensationReceipt, error
 	if err := json.Unmarshal(b, &receipt); err != nil {
 		return model.CompensationReceipt{}, err
 	}
+	if !model.SameTenant(receipt.TenantID, tenant) {
+		return model.CompensationReceipt{}, fmt.Errorf("%w: compensation receipt %s/%s", model.ErrCrossTenant, runID, attemptID)
+	}
 	return receipt, nil
 }
 
 func (m *Manager) List(runID string) ([]model.CompensationReceipt, error) {
-	dir := filepath.Join(m.root, clean(runID))
+	return m.ListTenant(model.DefaultTenant, runID)
+}
+
+func (m *Manager) ListTenant(tenant, runID string) ([]model.CompensationReceipt, error) {
+	dir := m.dirFor(tenant, runID)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -149,6 +173,9 @@ func (m *Manager) List(runID string) ([]model.CompensationReceipt, error) {
 		if err := json.Unmarshal(b, &receipt); err != nil {
 			return nil, err
 		}
+		if !model.SameTenant(receipt.TenantID, tenant) {
+			continue
+		}
 		result = append(result, receipt)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].CreatedAt.Before(result[j].CreatedAt) })
@@ -160,7 +187,7 @@ func (m *Manager) save(receipt model.CompensationReceipt) error {
 	if err != nil {
 		return err
 	}
-	path := m.path(receipt.RunID, receipt.AttemptID)
+	path := m.pathFor(receipt.TenantID, receipt.RunID, receipt.AttemptID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -183,7 +210,19 @@ func (m *Manager) save(receipt model.CompensationReceipt) error {
 }
 
 func (m *Manager) path(runID, attemptID string) string {
-	return filepath.Join(m.root, clean(runID), clean(attemptID)+".json")
+	return m.pathFor(model.DefaultTenant, runID, attemptID)
+}
+
+func (m *Manager) dirFor(tenant, runID string) string {
+	t := model.NormalizeTenant(tenant)
+	if t == model.DefaultTenant {
+		return filepath.Join(m.root, clean(runID))
+	}
+	return filepath.Join(m.root, "tenants", clean(t), clean(runID))
+}
+
+func (m *Manager) pathFor(tenant, runID, attemptID string) string {
+	return filepath.Join(m.dirFor(tenant, runID), clean(attemptID)+".json")
 }
 func clean(v string) string {
 	var b strings.Builder

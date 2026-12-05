@@ -57,6 +57,7 @@ type Definition struct {
 }
 
 type Binding struct {
+	TenantID     string           `json:"tenant_id,omitempty"`
 	RunID        string           `json:"run_id"`
 	StepID       string           `json:"step_id"`
 	AttemptID    string           `json:"attempt_id"`
@@ -71,6 +72,7 @@ type Binding struct {
 
 type AttemptRecord struct {
 	ID        string     `json:"id"`
+	TenantID  string     `json:"tenant_id,omitempty"`
 	RunID     string     `json:"run_id"`
 	StepID    string     `json:"step_id"`
 	Status    StepStatus `json:"status"`
@@ -81,6 +83,7 @@ type AttemptRecord struct {
 }
 
 type CompensationReceipt struct {
+	TenantID    string           `json:"tenant_id,omitempty"`
 	RunID       string           `json:"run_id"`
 	StepID      string           `json:"step_id"`
 	AttemptID   string           `json:"attempt_id"`
@@ -102,6 +105,7 @@ type StepState struct {
 
 type RunState struct {
 	ID             string                `json:"id"`
+	TenantID       string                `json:"tenant_id,omitempty"`
 	DefinitionID   string                `json:"definition_id"`
 	DefinitionHash string                `json:"definition_hash"`
 	Status         RunStatus             `json:"status"`
