@@ -35,9 +35,24 @@ func New(root string, store *artifacts.Store) (*Manager, error) {
 	return &Manager{store: store, root: receipts}, nil
 }
 
-// Plan returns only succeeded ancestors of the failed step. Successful independent
-// branches remain intact and can be inspected or resumed separately.
+// Plan returns the succeeded steps in the current uncommitted segment that must
+// be compensated after failedStep, in reverse topological order.
+//
+// The causal scope is the ancestor closure of the failed step (plus the failed
+// step itself when its effect bound was already recorded). Steps protected by a
+// durable commit boundary are subtracted: resources confirmed before a boundary
+// are never auto-revoked by a later segment failure, while their artifact
+// evidence (bindings, receipts, journal markers) is retained for cross-boundary
+// dependencies. Successful independent branches are never in the ancestor
+// closure and therefore remain intact.
 func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string {
+	return PlanWithin(g, state, failedStep, CommittedClosure(g, state))
+}
+
+// PlanWithin plans compensation with an explicit protected set (for example a
+// boundary watermark computed from a journal projection). It is the segment
+// planning primitive behind Plan.
+func PlanWithin(g *workflow.Graph, state *model.RunState, failedStep string, protected map[string]bool) []string {
 	eligible := g.Ancestors(failedStep)
 	if current := state.Steps[failedStep]; current != nil && current.Binding != nil {
 		eligible[failedStep] = true
@@ -45,11 +60,32 @@ func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string 
 	result := make([]string, 0)
 	for _, id := range g.ReverseTopological() {
 		step := state.Steps[id]
-		if eligible[id] && step != nil && step.Binding != nil && (step.Status == model.StepSucceeded || step.Status == model.StepFailed) {
+		if eligible[id] && !protected[id] && step != nil && step.Binding != nil && (step.Status == model.StepSucceeded || step.Status == model.StepFailed) {
 			result = append(result, id)
 		}
 	}
 	return result
+}
+
+// CommittedClosure returns every step covered by the run's durable commit
+// boundaries: each committed boundary step together with its transitive
+// dependency closure. Only boundary markers present in the projected journal
+// count; a boundary whose marker is missing or torn is not protected.
+func CommittedClosure(g *workflow.Graph, state *model.RunState) map[string]bool {
+	committed := make(map[string]bool)
+	if state == nil {
+		return committed
+	}
+	for _, boundaryID := range state.CommittedBoundaries {
+		if _, ok := g.Step(boundaryID); !ok {
+			continue
+		}
+		committed[boundaryID] = true
+		for ancestor := range g.Ancestors(boundaryID) {
+			committed[ancestor] = true
+		}
+	}
+	return committed
 }
 
 func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error) {

@@ -1,0 +1,17 @@
+{
+  "run_id": "boundary-demo-001",
+  "execute": true,
+  "definition": {
+    "id": "boundary-release",
+    "version": 1,
+    "steps": [
+      {"id": "prepare", "operation": {"kind": "write_file", "path": "boundary/manifest.txt", "content": "version=2\n"}},
+      {"id": "seal", "depends_on": ["prepare"], "commit_boundary": true,
+       "operation": {"kind": "append_file", "path": "boundary/ledger.log", "content": "manifest sealed\n"}},
+      {"id": "announce", "depends_on": ["seal"],
+       "operation": {"kind": "synthesize", "content": "boundary release announcement accepted"}},
+      {"id": "independent-audit",
+       "operation": {"kind": "write_file", "path": "audit/boundary-demo-001.txt", "content": "audit branch\n"}}
+    ]
+  }
+}

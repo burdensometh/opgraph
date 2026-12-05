@@ -107,6 +107,15 @@ type RunState struct {
 	Status         RunStatus             `json:"status"`
 	Steps          map[string]*StepState `json:"steps"`
 	FailureStep    string                `json:"failure_step,omitempty"`
-	CreatedAt      time.Time             `json:"created_at"`
-	UpdatedAt      time.Time             `json:"updated_at"`
+	// CommittedBoundaries lists the commit-boundary step IDs whose
+	// boundary_committed marker is durable in the hash-chained journal,
+	// in journal order. A boundary is effective only after its marker is
+	// persisted; a succeeded boundary without a marker is still uncommitted.
+	CommittedBoundaries []string `json:"committed_boundaries,omitempty"`
+	// CommittedSteps is the dependency closure covered by CommittedBoundaries
+	// (each boundary plus its transitive predecessors). Resources in this set
+	// are confirmed before a commit boundary and must never be auto-compensated.
+	CommittedSteps []string  `json:"committed_steps,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }

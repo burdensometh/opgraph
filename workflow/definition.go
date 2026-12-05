@@ -132,6 +132,36 @@ func topological(steps []model.StepSpec, deps func(model.StepSpec) []string) ([]
 func (g *Graph) Step(id string) (model.StepSpec, bool) { s, ok := g.byID[id]; return s, ok }
 func (g *Graph) Topological() []string                 { return append([]string(nil), g.topo...) }
 
+// Boundaries returns the step IDs declared as commit boundaries, in
+// topological order. Each boundary is the durable commit point for its
+// transitive dependency closure.
+func (g *Graph) Boundaries() []string {
+	result := make([]string, 0)
+	for _, id := range g.topo {
+		if g.byID[id].CommitBoundary {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+
+// BoundaryClosure returns the boundary step itself plus every transitive
+// DependsOn predecessor: the full set of steps protected once the boundary
+// commit marker is durable.
+func (g *Graph) BoundaryClosure(boundaryID string) []string {
+	if _, ok := g.byID[boundaryID]; !ok {
+		return nil
+	}
+	closure := g.Ancestors(boundaryID)
+	closure[boundaryID] = true
+	result := make([]string, 0, len(closure))
+	for id := range closure {
+		result = append(result, id)
+	}
+	sort.Strings(result)
+	return result
+}
+
 func (g *Graph) ReverseTopological() []string {
 	result := append([]string(nil), g.topo...)
 	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {

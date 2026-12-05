@@ -24,6 +24,24 @@ All file effects are resolved beneath `var/artifacts/resources`. Relative-path t
 
 The HTTP API supports creating, executing, resuming and inspecting runs. `GET /events`, `/artifacts` and `/compensations` provide independent observable evidence for each responsibility.
 
+## Commit boundaries
+
+A step may declare `"commit_boundary": true`. Such a step is a durable commit point for its transitive dependency closure (the boundary step plus every step it depends on). The boundary protocol is:
+
+1. The step's effect is executed and its attempt receipt is persisted; the executor's binding is registered and the journal records `effect_applied` (or `effect_reconciled` after an ambiguous crash) followed by `step_succeeded`, each fsynced.
+2. The engine verifies from the journal projection that the boundary step and **every predecessor** are persisted as succeeded.
+3. Only then does the journal append a `boundary_committed` marker carrying the covered step ids, attempt ids and artifact digests. That append is the commit point: the boundary is effective only after the predecessor nodes **and** the log are both durable.
+
+When a later step fails, compensation plans the failed step's ancestor closure minus the closures of all durable boundaries. Compensation therefore covers only the current uncommitted segment; resources confirmed before a boundary are never auto-deleted or truncated, and their bindings, attempt receipts and marker evidence remain available for cross-boundary dependencies. Independent branches are still outside the ancestor closure and remain intact.
+
+Recovery near a boundary distinguishes the windows correctly:
+
+- marker durable → the prefix is committed and excluded from compensation;
+- `step_succeeded` durable but the marker missing (stop between the two records) → the resume sweep re-runs the commit protocol and appends the marker;
+- marker append torn (partial final JSON line) → the journal repairs the truncated tail at the last valid record boundary, so the fragment is never replayed as a commit and never merges with the next append; the boundary is then committed through the same gate.
+
+A half-committed segment is thus never misread as committed (the marker is the only commit evidence) and never triggers a full rollback (effects are reconciled through the stable attempt identity instead of being repeated or compensated away).
+
 ## Recovery model
 
 The executor persists an attempt receipt immediately after the effect. The scheduler appends `effect_applied` afterwards. If execution stops between those boundaries, the next resume probes the same attempt identity, appends `effect_reconciled`, and never repeats the effect. A per-run generation lease fences concurrent resumers. The journal rejects broken sequence/hash chains and reports a truncated tail separately from interior corruption.

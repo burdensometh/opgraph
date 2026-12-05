@@ -3,6 +3,7 @@ package scheduler
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"opgraph/model"
@@ -10,9 +11,27 @@ import (
 	"opgraph/workflow"
 )
 
+// EventBoundaryCommitted is appended to the hash-chained journal once a commit
+// boundary's predecessors and the boundary step itself are durably persisted.
+// It is the atomic commit marker: before this event is durable the boundary is
+// still part of the active uncommitted segment.
+const EventBoundaryCommitted = "boundary_committed"
+
 type createdData struct {
 	DefinitionID   string `json:"definition_id"`
 	DefinitionHash string `json:"definition_hash"`
+}
+
+// boundaryCommitData is the evidence snapshot carried by a boundary marker.
+// It records exactly which steps/attempts/digests the commit covers so that
+// cross-boundary dependencies retain verifiable product evidence even though
+// the committed resources are excluded from later compensation.
+type boundaryCommitData struct {
+	BoundaryStep    string            `json:"boundary_step"`
+	CommittedSteps  []string          `json:"committed_steps"`
+	Attempts        map[string]string `json:"attempts,omitempty"`
+	ArtifactDigests map[string]string `json:"artifact_digests,omitempty"`
+	DefinitionHash  string            `json:"definition_hash,omitempty"`
 }
 
 func project(runID string, g *workflow.Graph, events []recovery.Event, definitionHash string) (*model.RunState, error) {
@@ -68,6 +87,11 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 			state.Steps[event.StepID].Status = model.StepCompensated
 		case "compensation_manual":
 			state.Steps[event.StepID].Status, state.Status = model.StepManual, model.RunManual
+		case EventBoundaryCommitted:
+			// The marker is only reachable through a validated hash chain, so a
+			// projected marker means the boundary commit is durable. A torn or
+			// missing marker never reaches this case.
+			state.CommittedBoundaries = append(state.CommittedBoundaries, event.StepID)
 		case "run_completed":
 			state.Status = model.RunCompleted
 		case "run_compensated":
@@ -79,6 +103,23 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 				state.Status = model.RunFailed
 			}
 		}
+	}
+	if len(state.CommittedBoundaries) > 0 {
+		closure := make(map[string]bool)
+		for _, boundaryID := range state.CommittedBoundaries {
+			if _, ok := g.Step(boundaryID); !ok {
+				continue
+			}
+			closure[boundaryID] = true
+			for ancestor := range g.Ancestors(boundaryID) {
+				closure[ancestor] = true
+			}
+		}
+		state.CommittedSteps = make([]string, 0, len(closure))
+		for id := range closure {
+			state.CommittedSteps = append(state.CommittedSteps, id)
+		}
+		sort.Strings(state.CommittedSteps)
 	}
 	return state, nil
 }

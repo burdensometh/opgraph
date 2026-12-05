@@ -77,9 +77,22 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Event{}, err
 	}
-	events, err := j.replayUnlocked(runID, true)
-	if err != nil && !errors.Is(err, ErrTruncatedTail) {
-		return Event{}, err
+	events, validBytes, err := j.replayUnlockedDetailed(runID)
+	if err != nil {
+		if !errors.Is(err, ErrTruncatedTail) {
+			return Event{}, err
+		}
+		// A crash mid-append left a partial final record. Drop the torn bytes
+		// so the new record is written at the chain prefix boundary instead of
+		// being concatenated onto the fragment. The torn record never validated
+		// and therefore never represented a committed event.
+		if truncErr := os.Truncate(j.EventPath(runID), validBytes); truncErr != nil {
+			return Event{}, truncErr
+		}
+		events, _, err = j.replayUnlockedDetailed(runID)
+		if err != nil {
+			return Event{}, err
+		}
 	}
 	var prev string
 	if len(events) > 0 {
@@ -115,23 +128,51 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 func (j *Journal) Replay(runID string) ([]Event, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return j.replayUnlocked(runID, false)
+	events, _, err := j.replayUnlockedDetailed(runID)
+	return events, err
 }
 
-func (j *Journal) replayUnlocked(runID string, allowTail bool) ([]Event, error) {
+// RepairTruncatedTail removes a partial final journal record left by a crash
+// during append. The valid hash-chained prefix is preserved verbatim. It
+// returns repaired=true when a torn tail was removed. A half-written boundary
+// marker is thus treated as absent (the boundary is not yet effective) rather
+// than as a committed marker or an interior chain corruption.
+func (j *Journal) RepairTruncatedTail(runID string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, validBytes, err := j.replayUnlockedDetailed(runID)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, ErrTruncatedTail) {
+		return false, err
+	}
+	if err := os.Truncate(j.EventPath(runID), validBytes); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// replayUnlockedDetailed replays the chain and returns validBytes, the byte
+// offset immediately after the last fully validated newline-terminated record.
+// A final incomplete record yields ErrTruncatedTail together with the valid
+// prefix events and that prefix's byte length.
+func (j *Journal) replayUnlockedDetailed(runID string) ([]Event, int64, error) {
 	f, err := os.Open(j.EventPath(runID))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	r := bufio.NewReader(f)
 	result := make([]Event, 0)
 	var prev string
+	var validBytes int64
 	for {
 		line, readErr := r.ReadBytes('\n')
+		rawLen := int64(len(line))
 		if len(line) == 0 && readErr == io.EOF {
 			break
 		}
@@ -143,23 +184,23 @@ func (j *Journal) replayUnlocked(runID string, allowTail bool) ([]Event, error) 
 		var e Event
 		if err := json.Unmarshal(line, &e); err != nil || !complete {
 			if readErr == io.EOF {
-				if allowTail {
-					return result, ErrTruncatedTail
-				}
-				return result, ErrTruncatedTail
+				// A final record without its newline (or with unparseable
+				// JSON at EOF) is a torn tail, never interior corruption.
+				return result, validBytes, ErrTruncatedTail
 			}
-			return nil, fmt.Errorf("%w at record %d", ErrCorruptJournal, len(result)+1)
+			return nil, validBytes, fmt.Errorf("%w at record %d", ErrCorruptJournal, len(result)+1)
 		}
 		if e.Seq != uint64(len(result)+1) || e.RunID != runID || e.PrevHash != prev || e.Hash != hashEvent(e) {
-			return nil, fmt.Errorf("%w at record %d", ErrCorruptJournal, len(result)+1)
+			return nil, validBytes, fmt.Errorf("%w at record %d", ErrCorruptJournal, len(result)+1)
 		}
 		result = append(result, e)
 		prev = e.Hash
+		validBytes += rawLen
 		if readErr == io.EOF {
 			break
 		}
 	}
-	return result, nil
+	return result, validBytes, nil
 }
 
 func hashEvent(e Event) string {

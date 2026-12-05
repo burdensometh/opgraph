@@ -117,6 +117,14 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 	if replayErr != nil && !errors.Is(replayErr, recovery.ErrTruncatedTail) {
 		return nil, replayErr
 	}
+	if errors.Is(replayErr, recovery.ErrTruncatedTail) {
+		// A torn final record (for example a half-written boundary marker) is
+		// not a commit. Remove the fragment before projecting so it can never
+		// be read as committed or concatenated into the next append.
+		if _, err := e.journal.RepairTruncatedTail(runID); err != nil {
+			return nil, err
+		}
+	}
 	state, err := project(runID, g, events, hash)
 	if err != nil {
 		return nil, err
@@ -132,6 +140,12 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		return nil, err
 	}
 	state, err = e.State(runID)
+	if err != nil {
+		return nil, err
+	}
+	// Complete any boundary commit whose step and predecessors are already
+	// durable but whose marker was not (crash window around the boundary).
+	state, err = e.sweepBoundaries(runID, g, state)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +185,22 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 				if _, err := e.journal.Append(runID, "step_succeeded", stepID, attemptID, nil); err != nil {
 					return nil, err
 				}
-				state, _ = e.State(runID)
+				state, err = e.State(runID)
+				if err != nil {
+					return nil, err
+				}
+				// The reconciled step may itself be a boundary: its effect
+				// evidence is now durably logged, so persist the commit marker
+				// before any later segment step runs.
+				if spec.CommitBoundary {
+					if err := e.commitBoundary(runID, g, state, stepID); err != nil {
+						return nil, err
+					}
+					state, err = e.State(runID)
+					if err != nil {
+						return nil, err
+					}
+				}
 				continue
 			}
 		}
@@ -212,7 +241,22 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		if _, err := e.journal.Append(runID, "step_succeeded", stepID, attemptID, nil); err != nil {
 			return nil, err
 		}
-		state, _ = e.State(runID)
+		state, err = e.State(runID)
+		if err != nil {
+			return nil, err
+		}
+		// Commit the boundary only after this step and its predecessors are
+		// durable in the journal. The marker is persisted before the loop
+		// advances, so a later failure compensates only the new segment.
+		if spec.CommitBoundary {
+			if err := e.commitBoundary(runID, g, state, stepID); err != nil {
+				return nil, err
+			}
+			state, err = e.State(runID)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if manual {
 		_, err = e.journal.Append(runID, "run_failed", "", "", map[string]string{"reason": "manual compensation required"})
@@ -248,9 +292,11 @@ func (e *Engine) State(runID string) (*model.RunState, error) {
 		return nil, err
 	}
 	events, err := e.journal.Replay(runID)
-	if err != nil {
+	if err != nil && !errors.Is(err, recovery.ErrTruncatedTail) {
 		return nil, err
 	}
+	// With a torn final record the returned events are the validated prefix;
+	// a half-written boundary marker is therefore not projected as committed.
 	return project(runID, g, events, hash)
 }
 
