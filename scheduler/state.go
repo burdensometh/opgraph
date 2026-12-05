@@ -19,7 +19,7 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 	now := time.Now().UTC()
 	state := &model.RunState{ID: runID, DefinitionID: g.Definition.ID, DefinitionHash: definitionHash, Status: model.RunPending, Steps: map[string]*model.StepState{}, CreatedAt: now, UpdatedAt: now}
 	for _, spec := range g.Definition.Steps {
-		state.Steps[spec.ID] = &model.StepState{ID: spec.ID, Status: model.StepPending}
+		state.Steps[spec.ID] = &model.StepState{ID: spec.ID, Status: model.StepPending, Inputs: map[string]model.AttemptInput{}}
 	}
 	for _, event := range events {
 		if event.RunID != runID {
@@ -41,6 +41,36 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
 			}
 			step.Status, step.AttemptID, step.Error = model.StepRunning, event.AttemptID, ""
+			step.Attempts++
+		case "inputs_bound":
+			step := state.Steps[event.StepID]
+			if step == nil {
+				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
+			}
+			var input model.AttemptInput
+			if err := json.Unmarshal(event.Data, &input); err != nil {
+				return nil, err
+			}
+			if input.AttemptID != event.AttemptID {
+				return nil, fmt.Errorf("inputs_bound attempt mismatch on step %s", event.StepID)
+			}
+			if step.Inputs == nil {
+				step.Inputs = map[string]model.AttemptInput{}
+			}
+			step.Inputs[event.AttemptID] = input
+		case "output_published":
+			step := state.Steps[event.StepID]
+			if step == nil {
+				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
+			}
+			var revision model.OutputRevision
+			if err := json.Unmarshal(event.Data, &revision); err != nil {
+				return nil, err
+			}
+			if revision.AttemptID != event.AttemptID {
+				return nil, fmt.Errorf("output_published attempt mismatch on step %s", event.StepID)
+			}
+			step.Output = &revision
 		case "effect_applied", "effect_reconciled":
 			step := state.Steps[event.StepID]
 			var binding model.Binding

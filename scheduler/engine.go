@@ -135,7 +135,7 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 	if err != nil {
 		return nil, err
 	}
-	var hadFailure, manual bool
+	var hadFailure, manual, interrupted bool
 	for _, stepID := range g.Topological() {
 		if err := ctx.Err(); err != nil {
 			return e.State(runID)
@@ -154,69 +154,22 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		if !ready {
 			continue
 		}
-		attemptID := stepState.AttemptID
-		if attemptID == "" {
-			attemptID, err = randomID(stepID)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := e.journal.Append(runID, "step_started", stepID, attemptID, nil); err != nil {
-				return nil, err
-			}
-		} else if stepState.Status == model.StepRunning {
-			if record, probeErr := e.executor.Probe(runID, attemptID); probeErr == nil && record.Binding != nil {
-				if _, err := e.journal.Append(runID, "effect_reconciled", stepID, attemptID, record.Binding); err != nil {
-					return nil, err
-				}
-				if _, err := e.journal.Append(runID, "step_succeeded", stepID, attemptID, nil); err != nil {
-					return nil, err
-				}
-				state, _ = e.State(runID)
-				continue
-			}
+		var failed bool
+		state, failed, interrupted, err = e.runStep(ctx, runID, g, state, spec)
+		if err != nil {
+			return state, err
 		}
-		binding, execErr := e.executor.Execute(ctx, runID, spec, attemptID)
-		if errors.Is(execErr, attempts.ErrInjectedAfterEffect) {
-			return e.State(runID)
+		if interrupted {
+			// An ambiguous after-effect crash: stop without applying any
+			// run-level terminal event; resume reconciles the attempt identity.
+			return state, nil
 		}
-		if execErr != nil {
-			hadFailure = true
-			_, _ = e.journal.Append(runID, "step_failed", stepID, attemptID, map[string]string{"error": execErr.Error()})
-			state, _ = e.State(runID)
-			if _, err := e.journal.Append(runID, "run_compensating", "", "", map[string]string{"failed_step": stepID}); err != nil {
-				return nil, err
-			}
-			for _, compensateID := range compensation.Plan(g, state, stepID) {
-				candidate := state.Steps[compensateID]
-				if candidate == nil || candidate.Binding == nil {
-					continue
-				}
-				_, _ = e.journal.Append(runID, "compensation_started", compensateID, candidate.AttemptID, nil)
-				receipt, compErr := e.compensator.Apply(*candidate.Binding)
-				if errors.Is(compErr, compensation.ErrManualResolution) {
-					manual = true
-					_, _ = e.journal.Append(runID, "compensation_manual", compensateID, candidate.AttemptID, receipt)
-					continue
-				}
-				if compErr != nil {
-					return e.State(runID)
-				}
-				_, _ = e.journal.Append(runID, "compensation_completed", compensateID, candidate.AttemptID, receipt)
-			}
-			state, _ = e.State(runID)
-			continue
-		}
-		if _, err := e.journal.Append(runID, "effect_applied", stepID, attemptID, binding); err != nil {
-			return nil, err
-		}
-		if _, err := e.journal.Append(runID, "step_succeeded", stepID, attemptID, nil); err != nil {
-			return nil, err
-		}
-		state, _ = e.State(runID)
+		hadFailure = hadFailure || failed
+		manual = manual || state.Status == model.RunManual
 	}
 	if manual {
 		_, err = e.journal.Append(runID, "run_failed", "", "", map[string]string{"reason": "manual compensation required"})
-	} else if hadFailure || state.FailureStep != "" {
+	} else if hadFailure {
 		_, err = e.journal.Append(runID, "run_compensated", "", "", nil)
 	} else {
 		_, err = e.journal.Append(runID, "run_completed", "", "", nil)
@@ -258,6 +211,49 @@ func (e *Engine) Events(runID string) ([]recovery.Event, error)  { return e.jour
 func (e *Engine) Bindings(runID string) ([]model.Binding, error) { return e.artifacts.List(runID) }
 func (e *Engine) CompensationReceipts(runID string) ([]model.CompensationReceipt, error) {
 	return e.compensator.List(runID)
+}
+
+// OutputRevisions replays the hash-chained journal and returns every
+// output_published revision in event order, including revisions superseded by
+// a retry, so an audit can explain what each downstream attempt actually read.
+func (e *Engine) OutputRevisions(runID string) ([]model.OutputRevision, error) {
+	events, err := e.journal.Replay(runID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]model.OutputRevision, 0)
+	for _, event := range events {
+		if event.Type != "output_published" {
+			continue
+		}
+		var revision model.OutputRevision
+		if err := json.Unmarshal(event.Data, &revision); err != nil {
+			return nil, err
+		}
+		result = append(result, revision)
+	}
+	return result, nil
+}
+
+// AttemptInputs returns the frozen input snapshot of every attempt that
+// reached inputs_bound, keyed by attempt id.
+func (e *Engine) AttemptInputs(runID string) (map[string]model.AttemptInput, error) {
+	events, err := e.journal.Replay(runID)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]model.AttemptInput{}
+	for _, event := range events {
+		if event.Type != "inputs_bound" {
+			continue
+		}
+		var input model.AttemptInput
+		if err := json.Unmarshal(event.Data, &input); err != nil {
+			return nil, err
+		}
+		result[event.AttemptID] = input
+	}
+	return result, nil
 }
 
 func (e *Engine) loadGraph(runID string) (*workflow.Graph, string, error) {

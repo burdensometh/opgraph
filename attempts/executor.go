@@ -86,7 +86,7 @@ func NewExecutor(root string, store *artifacts.Store, faults FaultInjector) (*Ex
 	return &Executor{store: store, receiptRoot: receipts, faults: faults}, nil
 }
 
-func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpec, attemptID string) (model.Binding, error) {
+func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpec, attemptID string, input *model.AttemptInput) (model.Binding, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -102,7 +102,7 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 		return *record.Binding, nil
 	}
 	started := time.Now().UTC()
-	record := model.AttemptRecord{ID: attemptID, RunID: runID, StepID: step.ID, Status: model.StepRunning, StartedAt: started}
+	record := model.AttemptRecord{ID: attemptID, RunID: runID, StepID: step.ID, Status: model.StepRunning, Input: input, StartedAt: started}
 	if err := e.faults.Check(runID, step.ID, BeforeEffect); err != nil {
 		record.Status, record.Error, record.EndedAt = model.StepFailed, err.Error(), time.Now().UTC()
 		_ = e.save(record)
