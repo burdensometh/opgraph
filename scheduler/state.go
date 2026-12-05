@@ -15,6 +15,22 @@ type createdData struct {
 	DefinitionHash string `json:"definition_hash"`
 }
 
+type subgraphStartedData struct {
+	ChildRunID string `json:"child_run_id"`
+}
+
+type subgraphReducedData struct {
+	ChildRunID  string                    `json:"child_run_id"`
+	ChildStatus model.RunStatus           `json:"child_status"`
+	Exports     []model.ArtifactReference `json:"exports,omitempty"`
+	Error       string                    `json:"error,omitempty"`
+}
+
+type subgraphCompensationData struct {
+	ChildRunID string `json:"child_run_id"`
+	Outcome    string `json:"outcome,omitempty"`
+}
+
 func project(runID string, g *workflow.Graph, events []recovery.Event, definitionHash string) (*model.RunState, error) {
 	now := time.Now().UTC()
 	state := &model.RunState{ID: runID, DefinitionID: g.Definition.ID, DefinitionHash: definitionHash, Status: model.RunPending, Steps: map[string]*model.StepState{}, CreatedAt: now, UpdatedAt: now}
@@ -48,6 +64,35 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 				return nil, err
 			}
 			step.Binding, step.AttemptID = &binding, event.AttemptID
+		case "inputs_resolved":
+			step := state.Steps[event.StepID]
+			var resolved map[string]string
+			if err := json.Unmarshal(event.Data, &resolved); err != nil {
+				return nil, err
+			}
+			step.ResolvedInputs = resolved
+		case "subgraph_started":
+			step := state.Steps[event.StepID]
+			var data subgraphStartedData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return nil, err
+			}
+			step.ChildRunID = data.ChildRunID
+		case "subgraph_reduced":
+			step := state.Steps[event.StepID]
+			var data subgraphReducedData
+			if err := json.Unmarshal(event.Data, &data); err != nil {
+				return nil, err
+			}
+			step.ChildRunID = data.ChildRunID
+			step.Exports = data.Exports
+			if data.ChildStatus == model.RunCompleted {
+				step.Status = model.StepSucceeded
+				step.Error = ""
+			} else {
+				step.Status = model.StepFailed
+				step.Error = data.Error
+			}
 		case "step_succeeded":
 			state.Steps[event.StepID].Status = model.StepSucceeded
 		case "step_failed":
@@ -67,6 +112,12 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 		case "compensation_completed":
 			state.Steps[event.StepID].Status = model.StepCompensated
 		case "compensation_manual":
+			state.Steps[event.StepID].Status, state.Status = model.StepManual, model.RunManual
+		case "subgraph_compensation_started":
+			state.Steps[event.StepID].Status = model.StepCompensating
+		case "subgraph_compensation_completed":
+			state.Steps[event.StepID].Status = model.StepCompensated
+		case "subgraph_compensation_manual":
 			state.Steps[event.StepID].Status, state.Status = model.StepManual, model.RunManual
 		case "run_completed":
 			state.Status = model.RunCompleted

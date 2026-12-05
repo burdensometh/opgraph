@@ -1,0 +1,37 @@
+{
+  "run_id": "nested-001",
+  "execute": true,
+  "definition": {
+    "id": "release-pipeline",
+    "version": 1,
+    "steps": [
+      {
+        "id": "build",
+        "operation": {"kind": "subgraph"},
+        "subgraph": {
+          "failure_policy": "escalate",
+          "definition": {
+            "id": "build-workflow",
+            "version": 1,
+            "steps": [
+              {"id": "compile", "operation": {"kind": "write_file", "path": "build/artifact.bin", "content": "binary-payload"}},
+              {"id": "checksum", "depends_on": ["compile"], "operation": {"kind": "synthesize", "content": "checksum-record"}}
+            ]
+          },
+          "exports": [
+            {"name": "artifact", "from_step": "compile"}
+          ]
+        }
+      },
+      {
+        "id": "release-note",
+        "depends_on": ["build"],
+        "operation": {
+          "kind": "synthesize",
+          "content": "release note references the child artifact",
+          "inputs": {"source": "ref:build.artifact"}
+        }
+      }
+    ]
+  }
+}

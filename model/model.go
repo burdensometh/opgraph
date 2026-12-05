@@ -35,11 +35,38 @@ const (
 	CompensateSemantic CompensationMode = "semantic_receipt"
 )
 
+// Subgraph failure policies decide which run owns the cleanup. The policy is
+// declared on the parent step and must never cause compensation on both sides.
+const (
+	// SubgraphPolicyInternal lets the child run compensate its own effects; the
+	// parent only observes the reduced failure and never touches child resources.
+	SubgraphPolicyInternal = "compensate_internal"
+	// SubgraphPolicyEscalate forbids child self-compensation. The child run stays
+	// failed with its bindings intact and the parent compensates them exactly once.
+	SubgraphPolicyEscalate = "escalate"
+)
+
 type Operation struct {
-	Kind    string            `json:"kind"`
-	Path    string            `json:"path,omitempty"`
-	Content string            `json:"content,omitempty"`
-	Inputs  map[string]string `json:"inputs,omitempty"`
+	Kind    string `json:"kind"`
+	Path    string `json:"path,omitempty"`
+	Content string `json:"content,omitempty"`
+	// Inputs may carry artifact references of the form "ref:<stepID>.<export>"
+	// when the step consumes an export produced by a subgraph step.
+	Inputs map[string]string `json:"inputs,omitempty"`
+}
+
+type SubgraphExport struct {
+	// Name is the export name visible to parent-graph steps.
+	Name string `json:"name"`
+	// FromStep references a step inside the child definition whose binding is
+	// exported to the parent as an artifact reference rather than a copy.
+	FromStep string `json:"from_step"`
+}
+
+type SubgraphSpec struct {
+	Definition    Definition       `json:"definition"`
+	Exports       []SubgraphExport `json:"exports,omitempty"`
+	FailurePolicy string           `json:"failure_policy,omitempty"`
 }
 
 type StepSpec struct {
@@ -48,6 +75,25 @@ type StepSpec struct {
 	CompensationDeps []string  `json:"compensation_depends_on,omitempty"`
 	Operation        Operation `json:"operation"`
 	CommitBoundary   bool      `json:"commit_boundary,omitempty"`
+	// Subgraph is required for operation kind "subgraph" and forbidden otherwise.
+	Subgraph *SubgraphSpec `json:"subgraph,omitempty"`
+}
+
+// ArtifactReference points at a binding owned by a child run. The parent keeps
+// the reference only; ownership, digest verification and compensation stay with
+// the child run.
+type ArtifactReference struct {
+	Name       string `json:"name"`
+	ChildRunID string `json:"child_run_id"`
+	StepID     string `json:"step_id"`
+	AttemptID  string `json:"attempt_id"`
+	Path       string `json:"path"`
+	Digest     string `json:"digest"`
+}
+
+type SubgraphInstance struct {
+	StepID     string `json:"step_id"`
+	ChildRunID string `json:"child_run_id"`
 }
 
 type Definition struct {
@@ -93,11 +139,14 @@ type CompensationReceipt struct {
 }
 
 type StepState struct {
-	ID        string     `json:"id"`
-	Status    StepStatus `json:"status"`
-	AttemptID string     `json:"attempt_id,omitempty"`
-	Binding   *Binding   `json:"binding,omitempty"`
-	Error     string     `json:"error,omitempty"`
+	ID             string              `json:"id"`
+	Status         StepStatus          `json:"status"`
+	AttemptID      string              `json:"attempt_id,omitempty"`
+	Binding        *Binding            `json:"binding,omitempty"`
+	Error          string              `json:"error,omitempty"`
+	ChildRunID     string              `json:"child_run_id,omitempty"`
+	Exports        []ArtifactReference `json:"exports,omitempty"`
+	ResolvedInputs map[string]string   `json:"resolved_inputs,omitempty"`
 }
 
 type RunState struct {
