@@ -256,8 +256,59 @@ func (e *Engine) State(runID string) (*model.RunState, error) {
 
 func (e *Engine) Events(runID string) ([]recovery.Event, error)  { return e.journal.Replay(runID) }
 func (e *Engine) Bindings(runID string) ([]model.Binding, error) { return e.artifacts.List(runID) }
+func (e *Engine) PendingArtifacts(runID string) ([]artifacts.PendingArtifact, error) {
+	return e.artifacts.ListPending(runID)
+}
 func (e *Engine) CompensationReceipts(runID string) ([]model.CompensationReceipt, error) {
 	return e.compensator.List(runID)
+}
+
+// MigrateOption adjusts a legacy v1 migration run through the engine's own
+// journal, artifact store and attempt receipts.
+type MigrateOption func(*recovery.V1MigrationConfig)
+
+// WithMigrationDefinitions supplies workflow definitions used to seed
+// definition.json for migrated runs and to infer compensation modes.
+func WithMigrationDefinitions(defs map[string]model.Definition) MigrateOption {
+	return func(cfg *recovery.V1MigrationConfig) { cfg.Definitions = defs }
+}
+
+// WithMigrationDefinitionDir points at a directory of <run-id>.json definitions.
+func WithMigrationDefinitionDir(dir string) MigrateOption {
+	return func(cfg *recovery.V1MigrationConfig) { cfg.DefinitionDir = dir }
+}
+
+// WithMigrationScanOrphans enables queueing resource files no claim covers.
+func WithMigrationScanOrphans(on bool) MigrateOption {
+	return func(cfg *recovery.V1MigrationConfig) { cfg.ScanOrphans = on }
+}
+
+// WithMigrationStrictDigest requires exact digest equality for claims.
+func WithMigrationStrictDigest(strict bool) MigrateOption {
+	return func(cfg *recovery.V1MigrationConfig) { cfg.StrictDigest = strict }
+}
+
+// MigrateLegacy performs a reentrant v1 -> v2 migration of legacy logs at
+// legacyPath (a JSONL file or directory). Proven artifacts are bound and
+// attempt receipts restored; unprovable resources land in the pending queue.
+// The engine mutex serializes migration against run execution.
+func (e *Engine) MigrateLegacy(ctx context.Context, legacyPath string, opts ...MigrateOption) (*recovery.V1MigrationReport, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	cfg := recovery.V1MigrationConfig{
+		Root:      e.root,
+		Journal:   e.journal,
+		Artifacts: e.artifacts,
+		Receipts:  e.executor,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	migrator, err := recovery.NewV1Migrator(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return migrator.MigratePath(ctx, legacyPath)
 }
 
 func (e *Engine) loadGraph(runID string) (*workflow.Graph, string, error) {

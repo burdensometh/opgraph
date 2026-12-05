@@ -139,6 +139,23 @@ func (e *Executor) Probe(runID, attemptID string) (model.AttemptRecord, error) {
 	return record, nil
 }
 
+// RestoreReceipt persists an attempt record reconstructed from a legacy v1 log
+// during migration. It lets the v2 resume path Probe the original attempt
+// identity, reconcile the already-applied effect and never repeat it. The
+// write is the same atomic receipt format used by the live executor.
+func (e *Executor) RestoreReceipt(record model.AttemptRecord) error {
+	if record.RunID == "" || record.ID == "" || record.StepID == "" {
+		return errors.New("restored attempt receipt identity is incomplete")
+	}
+	if record.Status == "" {
+		record.Status = model.StepSucceeded
+	}
+	if record.EndedAt.IsZero() {
+		record.EndedAt = time.Now().UTC()
+	}
+	return e.save(record)
+}
+
 func (e *Executor) apply(op model.Operation, runID, stepID, attemptID string) (model.Binding, error) {
 	now := time.Now().UTC()
 	switch op.Kind {

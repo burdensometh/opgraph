@@ -22,15 +22,30 @@ var (
 )
 
 type Event struct {
-	Seq       uint64          `json:"seq"`
-	RunID     string          `json:"run_id"`
-	Type      string          `json:"type"`
-	StepID    string          `json:"step_id,omitempty"`
-	AttemptID string          `json:"attempt_id,omitempty"`
-	At        time.Time       `json:"at"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	PrevHash  string          `json:"prev_hash,omitempty"`
-	Hash      string          `json:"hash"`
+	Seq       uint64               `json:"seq"`
+	RunID     string               `json:"run_id"`
+	Type      string               `json:"type"`
+	StepID    string               `json:"step_id,omitempty"`
+	AttemptID string               `json:"attempt_id,omitempty"`
+	At        time.Time            `json:"at"`
+	Data      json.RawMessage      `json:"data,omitempty"`
+	PrevHash  string               `json:"prev_hash,omitempty"`
+	Hash      string               `json:"hash"`
+	Migrated  *MigrationProvenance `json:"migrated,omitempty"`
+}
+
+// MigrationProvenance records where an event reconstructed from a legacy (v1)
+// log came from. It is part of the hashed event payload, so any later tampering
+// with the migration identity breaks the journal chain. DedupKey is the stable
+// idempotency key used by the reentrant v1 migrator.
+type MigrationProvenance struct {
+	Source     string          `json:"source"`                // always "v1"
+	SourceFile string          `json:"source_file,omitempty"` // base name of the legacy file
+	Line       int             `json:"line"`                  // 1-based line number in the source file
+	RecordHash string          `json:"record_hash"`           // sha256 of the exact legacy line
+	DedupKey   string          `json:"dedup_key"`             // stable replay dedup key
+	EntryKind  string          `json:"entry_kind"`            // "record" or "attribution"
+	RawRecord  json.RawMessage `json:"raw_record,omitempty"`  // the untouched legacy record
 }
 
 type Journal struct {
@@ -78,8 +93,21 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 		return Event{}, err
 	}
 	events, err := j.replayUnlocked(runID, true)
-	if err != nil && !errors.Is(err, ErrTruncatedTail) {
-		return Event{}, err
+	if err != nil {
+		if errors.Is(err, ErrTruncatedTail) {
+			// A previous write was torn: drop the incomplete final line so the
+			// new record chains after the last complete fact instead of being
+			// concatenated onto garbage.
+			if _, rerr := j.repairTailUnlocked(runID); rerr != nil {
+				return Event{}, rerr
+			}
+			events, err = j.replayUnlocked(runID, true)
+			if err != nil {
+				return Event{}, err
+			}
+		} else {
+			return Event{}, err
+		}
 	}
 	var prev string
 	if len(events) > 0 {

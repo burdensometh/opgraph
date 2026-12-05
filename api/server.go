@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"opgraph/model"
+	"opgraph/recovery"
 	"opgraph/scheduler"
 )
 
@@ -30,7 +31,9 @@ func New(engine *scheduler.Engine, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("POST /v1/runs/{runID}/resume", s.resumeRun)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/events", s.events)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/artifacts", s.artifacts)
+	s.mux.HandleFunc("GET /v1/runs/{runID}/pending", s.pending)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/compensations", s.compensations)
+	s.mux.HandleFunc("POST /v1/migrate", s.migrate)
 	return s
 }
 
@@ -114,6 +117,49 @@ func (s *Server) artifacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
+func (s *Server) pending(w http.ResponseWriter, r *http.Request) {
+	items, err := s.engine.PendingArtifacts(r.PathValue("runID"))
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+}
+
+type migrateRequest struct {
+	Path          string                      `json:"path"`
+	DefinitionDir string                      `json:"definition_dir,omitempty"`
+	Definitions   map[string]model.Definition `json:"definitions,omitempty"`
+	StrictDigest  bool                        `json:"strict_digest,omitempty"`
+	ScanOrphans   bool                        `json:"scan_orphans,omitempty"`
+}
+
+func (s *Server) migrate(w http.ResponseWriter, r *http.Request) {
+	var req migrateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(req.Path) == "" {
+		writeError(w, http.StatusBadRequest, errors.New("path to the legacy v1 log file or directory is required"))
+		return
+	}
+	opts := []scheduler.MigrateOption{
+		scheduler.WithMigrationDefinitionDir(req.DefinitionDir),
+		scheduler.WithMigrationStrictDigest(req.StrictDigest),
+		scheduler.WithMigrationScanOrphans(req.ScanOrphans),
+	}
+	if len(req.Definitions) > 0 {
+		opts = append(opts, scheduler.WithMigrationDefinitions(req.Definitions))
+	}
+	report, err := s.engine.MigrateLegacy(r.Context(), req.Path, opts...)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
 func (s *Server) compensations(w http.ResponseWriter, r *http.Request) {
 	items, err := s.engine.CompensationReceipts(r.PathValue("runID"))
 	if err != nil {
@@ -129,6 +175,10 @@ func (s *Server) writeEngineError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, scheduler.ErrRunExists):
 		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, recovery.ErrMigrationConflict), errors.Is(err, recovery.ErrMigrationMixedTail), errors.Is(err, recovery.ErrDefinitionConflict), errors.Is(err, recovery.ErrLeaseHeld):
+		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, recovery.ErrMigrationSource), errors.Is(err, recovery.ErrCorruptJournal), errors.Is(err, recovery.ErrTruncatedTail):
+		writeError(w, http.StatusBadRequest, err)
 	default:
 		writeError(w, http.StatusUnprocessableEntity, err)
 	}
