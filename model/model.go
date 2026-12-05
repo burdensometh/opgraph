@@ -56,6 +56,16 @@ type Definition struct {
 	Steps   []StepSpec `json:"steps"`
 }
 
+// RevisionMap is the explicit, user-supplied mapping between two revisions of
+// the same definition. Steps maps old step IDs to the step IDs that replaced
+// them in the new revision; steps absent from the map keep their identity when
+// the ID still exists in the new revision.
+type RevisionMap struct {
+	FromVersion int               `json:"from_version"`
+	ToVersion   int               `json:"to_version"`
+	Steps       map[string]string `json:"steps,omitempty"`
+}
+
 type Binding struct {
 	RunID        string           `json:"run_id"`
 	StepID       string           `json:"step_id"`
@@ -101,12 +111,13 @@ type StepState struct {
 }
 
 type RunState struct {
-	ID             string                `json:"id"`
-	DefinitionID   string                `json:"definition_id"`
-	DefinitionHash string                `json:"definition_hash"`
-	Status         RunStatus             `json:"status"`
-	Steps          map[string]*StepState `json:"steps"`
-	FailureStep    string                `json:"failure_step,omitempty"`
-	CreatedAt      time.Time             `json:"created_at"`
-	UpdatedAt      time.Time             `json:"updated_at"`
+	ID                string                `json:"id"`
+	DefinitionID      string                `json:"definition_id"`
+	DefinitionVersion int                   `json:"definition_version"`
+	DefinitionHash    string                `json:"definition_hash"`
+	Status            RunStatus             `json:"status"`
+	Steps             map[string]*StepState `json:"steps"`
+	FailureStep       string                `json:"failure_step,omitempty"`
+	CreatedAt         time.Time             `json:"created_at"`
+	UpdatedAt         time.Time             `json:"updated_at"`
 }

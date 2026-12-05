@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +66,49 @@ func (j *Journal) SaveDefinition(runID string, snapshot []byte) error {
 
 func (j *Journal) LoadDefinition(runID string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(j.RunDir(runID), "definition.json"))
+}
+
+// SaveDefinitionVersion stores a migrated revision alongside the immutable
+// baseline snapshot. The baseline definition.json is never overwritten, so the
+// original contract stays traceable for the whole life of the run.
+func (j *Journal) SaveDefinitionVersion(runID string, version int, snapshot []byte) error {
+	if version <= 0 {
+		return errors.New("definition version must be positive")
+	}
+	dir := j.RunDir(runID)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(dir, fmt.Sprintf("definition.v%d.json", version)), snapshot, 0o644)
+}
+
+func (j *Journal) LoadDefinitionVersion(runID string, version int) ([]byte, error) {
+	return os.ReadFile(filepath.Join(j.RunDir(runID), fmt.Sprintf("definition.v%d.json", version)))
+}
+
+// DefinitionVersions lists every revision snapshot held by this run, smallest
+// version first.
+func (j *Journal) DefinitionVersions(runID string) ([]int, error) {
+	entries, err := os.ReadDir(j.RunDir(runID))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	versions := make([]int, 0)
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "definition.json" {
+			continue
+		}
+		var version int
+		if _, err := fmt.Sscanf(name, "definition.v%d.json", &version); err == nil {
+			versions = append(versions, version)
+		}
+	}
+	sort.Ints(versions)
+	return versions, nil
 }
 
 func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event, error) {

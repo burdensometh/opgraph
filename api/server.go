@@ -5,11 +5,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"opgraph/model"
+	"opgraph/recovery"
 	"opgraph/scheduler"
+	"opgraph/workflow"
 )
 
 type Server struct {
@@ -24,10 +27,15 @@ func New(engine *scheduler.Engine, logger *slog.Logger) *Server {
 	}
 	s := &Server{engine: engine, logger: logger, mux: http.NewServeMux()}
 	s.mux.HandleFunc("GET /healthz", s.health)
+	s.mux.HandleFunc("POST /v1/definitions", s.publishDefinition)
+	s.mux.HandleFunc("GET /v1/definitions/{id}/versions", s.listDefinitions)
+	s.mux.HandleFunc("GET /v1/definitions/{id}/versions/{version}", s.getDefinition)
 	s.mux.HandleFunc("POST /v1/runs", s.createRun)
 	s.mux.HandleFunc("GET /v1/runs/{runID}", s.getRun)
 	s.mux.HandleFunc("POST /v1/runs/{runID}/execute", s.executeRun)
 	s.mux.HandleFunc("POST /v1/runs/{runID}/resume", s.resumeRun)
+	s.mux.HandleFunc("POST /v1/runs/{runID}/migrations", s.migrateRun)
+	s.mux.HandleFunc("GET /v1/runs/{runID}/definitions", s.definitionTrace)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/events", s.events)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/artifacts", s.artifacts)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/compensations", s.compensations)
@@ -44,8 +52,79 @@ type createRequest struct {
 	Execute    bool             `json:"execute,omitempty"`
 }
 
+type publishRequest struct {
+	Definition model.Definition `json:"definition"`
+}
+
+type migrateRequest struct {
+	Definition model.Definition  `json:"definition"`
+	Revision   model.RevisionMap `json:"revision_map"`
+}
+
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) publishDefinition(w http.ResponseWriter, r *http.Request) {
+	var req publishRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	hash, err := s.engine.PublishDefinition(req.Definition)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id": req.Definition.ID, "version": req.Definition.Version, "definition_hash": hash,
+	})
+}
+
+func (s *Server) listDefinitions(w http.ResponseWriter, r *http.Request) {
+	versions, err := s.engine.DefinitionVersions(r.PathValue("id"))
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("id"), "versions": versions, "count": len(versions)})
+}
+
+func (s *Server) getDefinition(w http.ResponseWriter, r *http.Request) {
+	version, err := strconv.Atoi(r.PathValue("version"))
+	if err != nil || version <= 0 {
+		writeError(w, http.StatusBadRequest, errors.New("version must be a positive integer"))
+		return
+	}
+	def, err := s.engine.DefinitionRevision(r.PathValue("id"), version)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, def)
+}
+
+func (s *Server) migrateRun(w http.ResponseWriter, r *http.Request) {
+	var req migrateRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	state, err := s.engine.MigrateRun(r.PathValue("runID"), req.Definition, req.Revision)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) definitionTrace(w http.ResponseWriter, r *http.Request) {
+	defs, err := s.engine.DefinitionTrace(r.PathValue("runID"))
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": defs, "count": len(defs)})
 }
 
 func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
@@ -124,11 +203,16 @@ func (s *Server) compensations(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeEngineError(w http.ResponseWriter, err error) {
+	var incompatible *workflow.IncompatibleRevision
 	switch {
 	case errors.Is(err, scheduler.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, scheduler.ErrRunExists):
+	case errors.Is(err, scheduler.ErrRunExists), errors.Is(err, scheduler.ErrRevisionAlreadyActive), errors.Is(err, recovery.ErrDefinitionVersionExists):
 		writeError(w, http.StatusConflict, err)
+	case errors.As(err, &incompatible), errors.Is(err, scheduler.ErrRunTerminal):
+		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, recovery.ErrDefinitionVersionMissing):
+		writeError(w, http.StatusNotFound, err)
 	default:
 		writeError(w, http.StatusUnprocessableEntity, err)
 	}

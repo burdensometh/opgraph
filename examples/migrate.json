@@ -1,0 +1,19 @@
+{
+  "definition": {
+    "id": "release-assets",
+    "version": 2,
+    "steps": [
+      {"id": "prep", "operation": {"kind": "write_file", "path": "release/manifest.txt", "content": "version=1\n"}},
+      {"id": "ledger", "depends_on": ["prep"], "operation": {"kind": "append_file", "path": "release/ledger.log", "content": "manifest prepared\n"}},
+      {"id": "announce", "depends_on": ["ledger"], "operation": {"kind": "synthesize", "content": "release announcement accepted"}},
+      {"id": "independent-audit", "operation": {"kind": "write_file", "path": "audit/demo-001.txt", "content": "audit branch\n"}}
+    ]
+  },
+  "revision_map": {
+    "from_version": 1,
+    "to_version": 2,
+    "steps": {
+      "prepare": "prep"
+    }
+  }
+}
