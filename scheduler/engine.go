@@ -17,6 +17,7 @@ import (
 	"opgraph/compensation"
 	"opgraph/model"
 	"opgraph/recovery"
+	"opgraph/tickets"
 	"opgraph/workflow"
 )
 
@@ -33,6 +34,7 @@ type Engine struct {
 	artifacts   *artifacts.Store
 	executor    *attempts.Executor
 	compensator *compensation.Manager
+	tickets     *tickets.Store
 	mu          sync.Mutex
 }
 
@@ -59,7 +61,11 @@ func Open(root string, faults attempts.FaultInjector) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{root: root, journal: journal, leases: recovery.NewLeaseStore(filepath.Join(root, "state")), artifacts: artifactStore, executor: executor, compensator: manager}, nil
+	ticketStore, err := tickets.New(filepath.Join(root, "tickets"))
+	if err != nil {
+		return nil, err
+	}
+	return &Engine{root: root, journal: journal, leases: recovery.NewLeaseStore(filepath.Join(root, "state")), artifacts: artifactStore, executor: executor, compensator: manager, tickets: ticketStore}, nil
 }
 
 func (e *Engine) CreateRun(runID string, def model.Definition) (*model.RunState, error) {
@@ -121,7 +127,22 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 	if err != nil {
 		return nil, err
 	}
-	if state.Status == model.RunCompleted {
+	if terminal(state.Status) {
+		return state, nil
+	}
+	// Heal tickets whose open event was lost to a crash, then apply any
+	// deadlines that passed while the run was waiting.
+	if err := e.republishOpenTickets(runID, state); err != nil {
+		return nil, err
+	}
+	if err := e.expireDueTickets(runID); err != nil {
+		return nil, err
+	}
+	state, err = e.State(runID)
+	if err != nil {
+		return nil, err
+	}
+	if terminal(state.Status) {
 		return state, nil
 	}
 	startType := "run_started"
@@ -135,7 +156,7 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 	if err != nil {
 		return nil, err
 	}
-	var hadFailure, manual bool
+	var hadFailure bool
 	for _, stepID := range g.Topological() {
 		if err := ctx.Err(); err != nil {
 			return e.State(runID)
@@ -194,12 +215,19 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 				_, _ = e.journal.Append(runID, "compensation_started", compensateID, candidate.AttemptID, nil)
 				receipt, compErr := e.compensator.Apply(*candidate.Binding)
 				if errors.Is(compErr, compensation.ErrManualResolution) {
-					manual = true
-					_, _ = e.journal.Append(runID, "compensation_manual", compensateID, candidate.AttemptID, receipt)
+					if err := e.openTicket(runID, g, candidate, receipt); err != nil {
+						return nil, err
+					}
 					continue
 				}
 				if compErr != nil {
 					return e.State(runID)
+				}
+				if receipt.Outcome == "semantic_compensation" && requiresConfirmation(g, compensateID) {
+					if err := e.openTicket(runID, g, candidate, receipt); err != nil {
+						return nil, err
+					}
+					continue
 				}
 				_, _ = e.journal.Append(runID, "compensation_completed", compensateID, candidate.AttemptID, receipt)
 			}
@@ -214,11 +242,29 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		}
 		state, _ = e.State(runID)
 	}
-	if manual {
-		_, err = e.journal.Append(runID, "run_failed", "", "", map[string]string{"reason": "manual compensation required"})
-	} else if hadFailure || state.FailureStep != "" {
+	state, err = e.State(runID)
+	if err != nil {
+		return nil, err
+	}
+	if terminal(state.Status) {
+		return state, nil
+	}
+	// A run with open manual tickets must never declare completion on its own;
+	// it waits for the business decision recorded on each ticket.
+	open, err := e.tickets.OpenTickets(runID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case len(open) > 0:
+		ids := make([]string, 0, len(open))
+		for _, ticket := range open {
+			ids = append(ids, ticket.ID)
+		}
+		_, err = e.journal.Append(runID, "run_awaiting_manual", "", "", map[string]any{"open_tickets": ids})
+	case hadFailure || state.FailureStep != "":
 		_, err = e.journal.Append(runID, "run_compensated", "", "", nil)
-	} else {
+	default:
 		_, err = e.journal.Append(runID, "run_completed", "", "", nil)
 	}
 	if err != nil {
@@ -258,6 +304,224 @@ func (e *Engine) Events(runID string) ([]recovery.Event, error)  { return e.jour
 func (e *Engine) Bindings(runID string) ([]model.Binding, error) { return e.artifacts.List(runID) }
 func (e *Engine) CompensationReceipts(runID string) ([]model.CompensationReceipt, error) {
 	return e.compensator.List(runID)
+}
+func (e *Engine) Tickets(runID string) ([]model.ManualTicket, error) {
+	return e.tickets.List(runID)
+}
+
+// ConfirmTicket records the business confirmation for one ticket and unblocks
+// exactly the nodes that ticket was blocking. The run leaves the manual state
+// only when no open tickets remain; a stale version or an expired deadline
+// never unblocks anything.
+func (e *Engine) ConfirmTicket(runID, ticketID string, version int, by, note string) (*model.RunState, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ticket, err := e.tickets.Confirm(runID, ticketID, version, by, note)
+	if errors.Is(err, tickets.ErrTicketExpired) {
+		if aerr := e.appendTicketExpired(runID, ticket); aerr != nil {
+			return nil, aerr
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := e.journal.Append(runID, "ticket_confirmed", ticket.StepID, ticket.AttemptID, ticketEventData{TicketID: ticket.ID, Version: ticket.Version}); err != nil {
+		return nil, err
+	}
+	state, err := e.State(runID)
+	if err != nil {
+		return nil, err
+	}
+	if state.Status != model.RunManual {
+		return state, nil
+	}
+	open, err := e.tickets.OpenTickets(runID)
+	if err != nil {
+		return nil, err
+	}
+	if len(open) == 0 {
+		if _, err := e.journal.Append(runID, "run_compensated", "", "", nil); err != nil {
+			return nil, err
+		}
+		state, err = e.State(runID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+// RejectTicket records a business rejection. The run moves to an explainable
+// terminal state carrying the rejection reason and stays there.
+func (e *Engine) RejectTicket(runID, ticketID string, version int, by, reason string) (*model.RunState, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ticket, err := e.tickets.Reject(runID, ticketID, version, by, reason)
+	if errors.Is(err, tickets.ErrTicketExpired) {
+		if aerr := e.appendTicketExpired(runID, ticket); aerr != nil {
+			return nil, aerr
+		}
+		return nil, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	terminalReason := "manual ticket " + ticket.ID + " rejected by " + by + ": " + reason
+	if _, err := e.journal.Append(runID, "ticket_rejected", ticket.StepID, ticket.AttemptID, ticketEventData{TicketID: ticket.ID, Version: ticket.Version, Reason: terminalReason}); err != nil {
+		return nil, err
+	}
+	state, err := e.State(runID)
+	if err != nil {
+		return nil, err
+	}
+	if state.Status == model.RunManual {
+		if _, err := e.journal.Append(runID, "run_failed", "", "", runFailedData{Reason: terminalReason, TicketID: ticket.ID}); err != nil {
+			return nil, err
+		}
+		state, err = e.State(runID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+// ReissueTicket updates a ticket's suggested action, confirmation condition or
+// deadline and bumps its version, invalidating every decision issued against
+// an older version.
+func (e *Engine) ReissueTicket(runID, ticketID, action, condition string, ttl time.Duration) (model.ManualTicket, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ticket, err := e.tickets.Reissue(runID, ticketID, action, condition, ttl)
+	if errors.Is(err, tickets.ErrTicketExpired) {
+		if aerr := e.appendTicketExpired(runID, ticket); aerr != nil {
+			return model.ManualTicket{}, aerr
+		}
+		return ticket, err
+	}
+	if err != nil {
+		return model.ManualTicket{}, err
+	}
+	if _, err := e.journal.Append(runID, "ticket_reissued", ticket.StepID, ticket.AttemptID, ticketEventData{TicketID: ticket.ID, Version: ticket.Version}); err != nil {
+		return model.ManualTicket{}, err
+	}
+	return ticket, nil
+}
+
+const defaultTicketTTL = 24 * time.Hour
+
+// openTicket creates the manual ticket for a compensation that must not be
+// declared complete automatically and records the ticket_opened event.
+func (e *Engine) openTicket(runID string, g *workflow.Graph, candidate *model.StepState, receipt model.CompensationReceipt) error {
+	ticket, err := e.tickets.Open(buildTicket(runID, g, candidate, receipt))
+	if err != nil {
+		return err
+	}
+	_, err = e.journal.Append(runID, "ticket_opened", candidate.ID, candidate.AttemptID, ticket)
+	return err
+}
+
+func buildTicket(runID string, g *workflow.Graph, candidate *model.StepState, receipt model.CompensationReceipt) model.ManualTicket {
+	binding := candidate.Binding
+	action := "inspect the resource, reconcile the foreign changes, and record the accepted end state"
+	condition := "a business owner confirms the reconciled state and accepts that automatic compensation stops here"
+	if receipt.Outcome == "semantic_compensation" {
+		action = "verify that downstream consumers stopped using the synthetic output and acknowledge the invalidation receipt"
+		condition = "a business owner confirms the invalidation receipt was applied downstream before the deadline"
+	}
+	ttl := defaultTicketTTL
+	if spec, ok := g.Step(candidate.ID); ok && spec.Confirmation != nil {
+		if spec.Confirmation.SuggestedAction != "" {
+			action = spec.Confirmation.SuggestedAction
+		}
+		if spec.Confirmation.ConfirmationCondition != "" {
+			condition = spec.Confirmation.ConfirmationCondition
+		}
+		if spec.Confirmation.TTLSeconds > 0 {
+			ttl = time.Duration(spec.Confirmation.TTLSeconds) * time.Second
+		}
+	}
+	ticket := model.ManualTicket{
+		ID:        "ticket-" + candidate.AttemptID,
+		RunID:     runID,
+		StepID:    candidate.ID,
+		AttemptID: candidate.AttemptID,
+		OriginalEffect: model.EffectSummary{
+			Path:               binding.Path,
+			Digest:             binding.Digest,
+			Size:               binding.Size,
+			Mode:               binding.Mode,
+			ReceiptOutcome:     receipt.Outcome,
+			ReceiptExplanation: receipt.Explanation,
+			BeforeHash:         receipt.BeforeHash,
+			AfterHash:          receipt.AfterHash,
+		},
+		SuggestedAction:       action,
+		ConfirmationCondition: condition,
+		ExpiresAt:             time.Now().UTC().Add(ttl),
+	}
+	return ticket
+}
+
+func requiresConfirmation(g *workflow.Graph, stepID string) bool {
+	spec, ok := g.Step(stepID)
+	return ok && spec.Confirmation != nil
+}
+
+// republishOpenTickets re-appends ticket_opened for tickets whose event was
+// lost between the ticket write and the journal append, so a crashed
+// compensation pass cannot leave a step stuck in compensating.
+func (e *Engine) republishOpenTickets(runID string, state *model.RunState) error {
+	if state.Status != model.RunCompensating && state.Status != model.RunManual {
+		return nil
+	}
+	open, err := e.tickets.OpenTickets(runID)
+	if err != nil {
+		return err
+	}
+	for _, ticket := range open {
+		step := state.Steps[ticket.StepID]
+		if step == nil || step.Status == model.StepManual {
+			continue
+		}
+		if _, err := e.journal.Append(runID, "ticket_opened", ticket.StepID, ticket.AttemptID, ticket); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// expireDueTickets sweeps tickets past their deadline into the expired state.
+func (e *Engine) expireDueTickets(runID string) error {
+	expired, err := e.tickets.ExpireDue(runID)
+	if err != nil {
+		return err
+	}
+	for _, ticket := range expired {
+		if err := e.appendTicketExpired(runID, ticket); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// appendTicketExpired records the expiry of one ticket and, while the run is
+// still waiting, moves it to its explainable terminal state.
+func (e *Engine) appendTicketExpired(runID string, ticket model.ManualTicket) error {
+	reason := "manual ticket " + ticket.ID + " expired before confirmation"
+	if _, err := e.journal.Append(runID, "ticket_expired", ticket.StepID, ticket.AttemptID, ticketEventData{TicketID: ticket.ID, Version: ticket.Version, Reason: reason}); err != nil {
+		return err
+	}
+	state, err := e.State(runID)
+	if err != nil {
+		return err
+	}
+	if state.Status != model.RunManual {
+		return nil
+	}
+	_, err = e.journal.Append(runID, "run_failed", "", "", runFailedData{Reason: reason, TicketID: ticket.ID})
+	return err
 }
 
 func (e *Engine) loadGraph(runID string) (*workflow.Graph, string, error) {

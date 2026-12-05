@@ -15,6 +15,30 @@ type createdData struct {
 	DefinitionHash string `json:"definition_hash"`
 }
 
+type ticketEventData struct {
+	TicketID string `json:"ticket_id"`
+	Version  int    `json:"version"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+type runFailedData struct {
+	Reason   string `json:"reason"`
+	TicketID string `json:"ticket_id,omitempty"`
+}
+
+func terminal(status model.RunStatus) bool {
+	return status == model.RunCompleted || status == model.RunCompensated || status == model.RunFailed
+}
+
+func hasManualSteps(state *model.RunState) bool {
+	for _, step := range state.Steps {
+		if step.Status == model.StepManual {
+			return true
+		}
+	}
+	return false
+}
+
 func project(runID string, g *workflow.Graph, events []recovery.Event, definitionHash string) (*model.RunState, error) {
 	now := time.Now().UTC()
 	state := &model.RunState{ID: runID, DefinitionID: g.Definition.ID, DefinitionHash: definitionHash, Status: model.RunPending, Steps: map[string]*model.StepState{}, CreatedAt: now, UpdatedAt: now}
@@ -34,7 +58,9 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 			}
 			state.DefinitionID, state.DefinitionHash, state.CreatedAt = data.DefinitionID, data.DefinitionHash, event.At
 		case "run_started", "run_resumed":
-			state.Status = model.RunRunning
+			if !terminal(state.Status) {
+				state.Status = model.RunRunning
+			}
 		case "step_started":
 			step := state.Steps[event.StepID]
 			if step == nil {
@@ -68,16 +94,43 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 			state.Steps[event.StepID].Status = model.StepCompensated
 		case "compensation_manual":
 			state.Steps[event.StepID].Status, state.Status = model.StepManual, model.RunManual
+		case "ticket_opened":
+			step := state.Steps[event.StepID]
+			if step == nil {
+				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
+			}
+			step.Status, state.Status = model.StepManual, model.RunManual
+		case "ticket_confirmed":
+			step := state.Steps[event.StepID]
+			if step == nil {
+				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
+			}
+			step.Status = model.StepCompensated
+		case "ticket_rejected", "ticket_expired":
+			step := state.Steps[event.StepID]
+			if step == nil {
+				return nil, fmt.Errorf("event references unknown step %s", event.StepID)
+			}
+			var data ticketEventData
+			_ = json.Unmarshal(event.Data, &data)
+			step.Error = data.Reason
+		case "run_awaiting_manual":
+			if state.Status != model.RunFailed {
+				state.Status = model.RunManual
+			}
 		case "run_completed":
-			state.Status = model.RunCompleted
+			if state.Status != model.RunFailed {
+				state.Status = model.RunCompleted
+			}
 		case "run_compensated":
-			if state.Status != model.RunManual {
+			if state.Status != model.RunFailed && !hasManualSteps(state) {
 				state.Status = model.RunCompensated
 			}
 		case "run_failed":
-			if state.Status != model.RunManual {
-				state.Status = model.RunFailed
-			}
+			state.Status = model.RunFailed
+			var data runFailedData
+			_ = json.Unmarshal(event.Data, &data)
+			state.TerminalReason = data.Reason
 		}
 	}
 	return state, nil

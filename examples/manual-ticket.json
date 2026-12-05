@@ -1,0 +1,13 @@
+{
+  "run_id": "demo-manual-001",
+  "execute": true,
+  "definition": {
+    "id": "release-with-confirmation",
+    "version": 1,
+    "steps": [
+      {"id": "prepare", "operation": {"kind": "write_file", "path": "release/manifest.txt", "content": "version=2\n"}},
+      {"id": "announce", "depends_on": ["prepare"], "operation": {"kind": "synthesize", "content": "release v2 announced to subscribers"}, "confirmation": {"suggested_action": "verify subscribers stopped consuming the v2 announcement and acknowledge the invalidation receipt", "confirmation_condition": "the distribution owner confirms downstream invalidation before the deadline", "ttl_seconds": 86400}},
+      {"id": "publish", "depends_on": ["announce"], "operation": {"kind": "write_file", "path": "release/manifest.txt", "content": "version=2 published\n"}}
+    ]
+  }
+}

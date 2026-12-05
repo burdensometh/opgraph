@@ -10,6 +10,7 @@ import (
 
 	"opgraph/model"
 	"opgraph/scheduler"
+	"opgraph/tickets"
 )
 
 type Server struct {
@@ -31,6 +32,10 @@ func New(engine *scheduler.Engine, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /v1/runs/{runID}/events", s.events)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/artifacts", s.artifacts)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/compensations", s.compensations)
+	s.mux.HandleFunc("GET /v1/runs/{runID}/tickets", s.tickets)
+	s.mux.HandleFunc("POST /v1/runs/{runID}/tickets/{ticketID}/confirm", s.confirmTicket)
+	s.mux.HandleFunc("POST /v1/runs/{runID}/tickets/{ticketID}/reject", s.rejectTicket)
+	s.mux.HandleFunc("POST /v1/runs/{runID}/tickets/{ticketID}/reissue", s.reissueTicket)
 	return s
 }
 
@@ -123,11 +128,96 @@ func (s *Server) compensations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
 }
 
+func (s *Server) tickets(w http.ResponseWriter, r *http.Request) {
+	items, err := s.engine.Tickets(r.PathValue("runID"))
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+}
+
+type confirmTicketRequest struct {
+	Version     int    `json:"version"`
+	ConfirmedBy string `json:"confirmed_by"`
+	Note        string `json:"note,omitempty"`
+}
+
+func (s *Server) confirmTicket(w http.ResponseWriter, r *http.Request) {
+	var req confirmTicketRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Version <= 0 || req.ConfirmedBy == "" {
+		writeError(w, http.StatusBadRequest, errors.New("version and confirmed_by are required"))
+		return
+	}
+	state, err := s.engine.ConfirmTicket(r.PathValue("runID"), r.PathValue("ticketID"), req.Version, req.ConfirmedBy, req.Note)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+type rejectTicketRequest struct {
+	Version    int    `json:"version"`
+	RejectedBy string `json:"rejected_by"`
+	Reason     string `json:"reason"`
+}
+
+func (s *Server) rejectTicket(w http.ResponseWriter, r *http.Request) {
+	var req rejectTicketRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.Version <= 0 || req.RejectedBy == "" || req.Reason == "" {
+		writeError(w, http.StatusBadRequest, errors.New("version, rejected_by and reason are required"))
+		return
+	}
+	state, err := s.engine.RejectTicket(r.PathValue("runID"), r.PathValue("ticketID"), req.Version, req.RejectedBy, req.Reason)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+type reissueTicketRequest struct {
+	SuggestedAction       string `json:"suggested_action,omitempty"`
+	ConfirmationCondition string `json:"confirmation_condition,omitempty"`
+	TTLSeconds            int64  `json:"ttl_seconds,omitempty"`
+}
+
+func (s *Server) reissueTicket(w http.ResponseWriter, r *http.Request) {
+	var req reissueTicketRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.SuggestedAction == "" && req.ConfirmationCondition == "" && req.TTLSeconds <= 0 {
+		writeError(w, http.StatusBadRequest, errors.New("reissue requires a new suggested action, confirmation condition or ttl"))
+		return
+	}
+	ticket, err := s.engine.ReissueTicket(r.PathValue("runID"), r.PathValue("ticketID"), req.SuggestedAction, req.ConfirmationCondition, time.Duration(req.TTLSeconds)*time.Second)
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ticket)
+}
+
 func (s *Server) writeEngineError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, scheduler.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, err)
 	case errors.Is(err, scheduler.ErrRunExists):
+		writeError(w, http.StatusConflict, err)
+	case errors.Is(err, tickets.ErrTicketNotFound):
+		writeError(w, http.StatusNotFound, err)
+	case errors.Is(err, tickets.ErrTicketVersion), errors.Is(err, tickets.ErrTicketClosed), errors.Is(err, tickets.ErrTicketExpired):
 		writeError(w, http.StatusConflict, err)
 	default:
 		writeError(w, http.StatusUnprocessableEntity, err)

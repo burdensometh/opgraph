@@ -35,6 +35,56 @@ const (
 	CompensateSemantic CompensationMode = "semantic_receipt"
 )
 
+type TicketStatus string
+
+const (
+	TicketOpen      TicketStatus = "open"
+	TicketConfirmed TicketStatus = "confirmed"
+	TicketRejected  TicketStatus = "rejected"
+	TicketExpired   TicketStatus = "expired"
+)
+
+// ConfirmationPolicy marks a step whose semantic compensation must wait for a
+// business confirmation instead of completing automatically. Empty fields fall
+// back to system defaults when the ticket is opened.
+type ConfirmationPolicy struct {
+	SuggestedAction       string `json:"suggested_action,omitempty"`
+	ConfirmationCondition string `json:"confirmation_condition,omitempty"`
+	TTLSeconds            int64  `json:"ttl_seconds,omitempty"`
+}
+
+// EffectSummary captures the original effect a manual ticket refers to, so the
+// business operator can judge the remediation without replaying the journal.
+type EffectSummary struct {
+	Path               string           `json:"path"`
+	Digest             string           `json:"digest"`
+	Size               int64            `json:"size"`
+	Mode               CompensationMode `json:"mode"`
+	ReceiptOutcome     string           `json:"receipt_outcome"`
+	ReceiptExplanation string           `json:"receipt_explanation"`
+	BeforeHash         string           `json:"before_hash,omitempty"`
+	AfterHash          string           `json:"after_hash,omitempty"`
+}
+
+// ManualTicket blocks a run until a business operator confirms the remediation
+// of a compensation that cannot be declared complete automatically.
+type ManualTicket struct {
+	ID                    string        `json:"id"`
+	RunID                 string        `json:"run_id"`
+	StepID                string        `json:"step_id"`
+	AttemptID             string        `json:"attempt_id"`
+	Version               int           `json:"version"`
+	Status                TicketStatus  `json:"status"`
+	OriginalEffect        EffectSummary `json:"original_effect"`
+	SuggestedAction       string        `json:"suggested_action"`
+	ConfirmationCondition string        `json:"confirmation_condition"`
+	CreatedAt             time.Time     `json:"created_at"`
+	ExpiresAt             time.Time     `json:"expires_at"`
+	ResolvedBy            string        `json:"resolved_by,omitempty"`
+	ResolutionNote        string        `json:"resolution_note,omitempty"`
+	ResolvedAt            time.Time     `json:"resolved_at,omitempty"`
+}
+
 type Operation struct {
 	Kind    string            `json:"kind"`
 	Path    string            `json:"path,omitempty"`
@@ -43,11 +93,12 @@ type Operation struct {
 }
 
 type StepSpec struct {
-	ID               string    `json:"id"`
-	DependsOn        []string  `json:"depends_on,omitempty"`
-	CompensationDeps []string  `json:"compensation_depends_on,omitempty"`
-	Operation        Operation `json:"operation"`
-	CommitBoundary   bool      `json:"commit_boundary,omitempty"`
+	ID               string              `json:"id"`
+	DependsOn        []string            `json:"depends_on,omitempty"`
+	CompensationDeps []string            `json:"compensation_depends_on,omitempty"`
+	Operation        Operation           `json:"operation"`
+	CommitBoundary   bool                `json:"commit_boundary,omitempty"`
+	Confirmation     *ConfirmationPolicy `json:"confirmation,omitempty"`
 }
 
 type Definition struct {
@@ -107,6 +158,7 @@ type RunState struct {
 	Status         RunStatus             `json:"status"`
 	Steps          map[string]*StepState `json:"steps"`
 	FailureStep    string                `json:"failure_step,omitempty"`
+	TerminalReason string                `json:"terminal_reason,omitempty"`
 	CreatedAt      time.Time             `json:"created_at"`
 	UpdatedAt      time.Time             `json:"updated_at"`
 }

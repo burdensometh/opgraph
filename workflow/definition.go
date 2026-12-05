@@ -44,6 +44,9 @@ func Build(def model.Definition) (*Graph, error) {
 		if err := validateOperation(step.Operation); err != nil {
 			return nil, fmt.Errorf("step %s: %w", step.ID, err)
 		}
+		if step.Confirmation != nil && step.Confirmation.TTLSeconds < 0 {
+			return nil, fmt.Errorf("step %s: confirmation ttl cannot be negative", step.ID)
+		}
 		g.byID[step.ID] = step
 	}
 	for _, step := range def.Steps {
