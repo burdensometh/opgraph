@@ -66,18 +66,26 @@ type Binding struct {
 	OriginalSize int64            `json:"original_size,omitempty"`
 	OriginalHash string           `json:"original_hash,omitempty"`
 	Mode         CompensationMode `json:"mode"`
-	CreatedAt    time.Time        `json:"created_at"`
+	// LeaseGeneration and LeaseOwner record the fence under which the external
+	// effect was performed, proving the effect came from a valid lease holder.
+	LeaseGeneration uint64    `json:"lease_generation"`
+	LeaseOwner      string    `json:"lease_owner,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type AttemptRecord struct {
-	ID        string     `json:"id"`
-	RunID     string     `json:"run_id"`
-	StepID    string     `json:"step_id"`
-	Status    StepStatus `json:"status"`
-	Binding   *Binding   `json:"binding,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	StartedAt time.Time  `json:"started_at"`
-	EndedAt   time.Time  `json:"ended_at,omitempty"`
+	ID      string     `json:"id"`
+	RunID   string     `json:"run_id"`
+	StepID  string     `json:"step_id"`
+	Status  StepStatus `json:"status"`
+	Binding *Binding   `json:"binding,omitempty"`
+	Error   string     `json:"error,omitempty"`
+	// LeaseGeneration/LeaseOwner stamp the attempt receipt with the fence that
+	// opened it, so recovery can attribute the persisted effect to a generation.
+	LeaseGeneration uint64    `json:"lease_generation"`
+	LeaseOwner      string    `json:"lease_owner,omitempty"`
+	StartedAt       time.Time `json:"started_at"`
+	EndedAt         time.Time `json:"ended_at,omitempty"`
 }
 
 type CompensationReceipt struct {
@@ -89,7 +97,11 @@ type CompensationReceipt struct {
 	Explanation string           `json:"explanation"`
 	BeforeHash  string           `json:"before_hash,omitempty"`
 	AfterHash   string           `json:"after_hash,omitempty"`
-	CreatedAt   time.Time        `json:"created_at"`
+	// LeaseGeneration/LeaseOwner prove the compensating effect came from the
+	// current holder rather than a superseded one.
+	LeaseGeneration uint64    `json:"lease_generation"`
+	LeaseOwner      string    `json:"lease_owner,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 type StepState struct {

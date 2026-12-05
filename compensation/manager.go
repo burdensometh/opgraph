@@ -13,26 +13,39 @@ import (
 
 	"opgraph/artifacts"
 	"opgraph/model"
+	"opgraph/recovery"
 	"opgraph/workflow"
 )
 
 var ErrManualResolution = errors.New("compensation requires manual resolution")
 
-type Manager struct {
-	store *artifacts.Store
-	root  string
-	mu    sync.Mutex
+// Fence is re-exported for callers that also drive the attempt executor.
+type Fence = recovery.Fence
+
+// FenceValidator is satisfied by *recovery.LeaseStore.
+type FenceValidator interface {
+	Validate(runID string, fence Fence) error
 }
 
-func New(root string, store *artifacts.Store) (*Manager, error) {
+type Manager struct {
+	store  *artifacts.Store
+	root   string
+	fences FenceValidator
+	mu     sync.Mutex
+}
+
+func New(root string, store *artifacts.Store, fences FenceValidator) (*Manager, error) {
 	if store == nil {
 		return nil, errors.New("artifact store is required")
+	}
+	if fences == nil {
+		return nil, errors.New("lease fence validator is required")
 	}
 	receipts := filepath.Join(root, "compensation-receipts")
 	if err := os.MkdirAll(receipts, 0o755); err != nil {
 		return nil, err
 	}
-	return &Manager{store: store, root: receipts}, nil
+	return &Manager{store: store, root: receipts, fences: fences}, nil
 }
 
 // Plan returns only succeeded ancestors of the failed step. Successful independent
@@ -52,13 +65,22 @@ func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string 
 	return result
 }
 
-func (m *Manager) Apply(binding model.Binding) (model.CompensationReceipt, error) {
+// Apply compensates a binding only under a valid fence. The receipt records
+// the generation that performed the compensating effect, so the evidence trail
+// is attributable to the lease holder that was current at the time.
+func (m *Manager) Apply(binding model.Binding, fence Fence) (model.CompensationReceipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if fence.Generation == 0 || fence.Owner == "" {
+		return model.CompensationReceipt{}, errors.New("compensation requires a non-zero lease fence")
+	}
+	if err := m.fences.Validate(binding.RunID, fence); err != nil {
+		return model.CompensationReceipt{}, err
+	}
 	if existing, err := m.Get(binding.RunID, binding.AttemptID); err == nil {
 		return existing, nil
 	}
-	receipt := model.CompensationReceipt{RunID: binding.RunID, StepID: binding.StepID, AttemptID: binding.AttemptID, Mode: binding.Mode, BeforeHash: binding.Digest, CreatedAt: time.Now().UTC()}
+	receipt := model.CompensationReceipt{RunID: binding.RunID, StepID: binding.StepID, AttemptID: binding.AttemptID, Mode: binding.Mode, BeforeHash: binding.Digest, LeaseGeneration: fence.Generation, LeaseOwner: fence.Owner, CreatedAt: time.Now().UTC()}
 	switch binding.Mode {
 	case model.CompensateDelete:
 		if _, _, err := m.store.VerifyCurrent(binding); err != nil {

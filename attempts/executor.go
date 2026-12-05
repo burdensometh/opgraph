@@ -15,6 +15,7 @@ import (
 
 	"opgraph/artifacts"
 	"opgraph/model"
+	"opgraph/recovery"
 )
 
 var (
@@ -65,34 +66,56 @@ func (s *ScriptedFaults) Check(runID, stepID string, point FaultPoint) error {
 	return ErrInjectedAfterEffect
 }
 
+// Fence is re-exported so callers do not need a second import just to pass a
+// fencing token to the executor.
+type Fence = recovery.Fence
+
+// FenceValidator validates that a fence still names the current lease holder.
+// *recovery.LeaseStore satisfies it.
+type FenceValidator interface {
+	Validate(runID string, fence Fence) error
+}
+
 type Executor struct {
 	store       *artifacts.Store
 	receiptRoot string
 	faults      FaultInjector
+	fences      FenceValidator
 	mu          sync.Mutex
 }
 
-func NewExecutor(root string, store *artifacts.Store, faults FaultInjector) (*Executor, error) {
+func NewExecutor(root string, store *artifacts.Store, faults FaultInjector, fences FenceValidator) (*Executor, error) {
 	if store == nil {
 		return nil, errors.New("artifact store is required")
 	}
 	if faults == nil {
 		faults = NoFaults{}
 	}
+	if fences == nil {
+		return nil, errors.New("lease fence validator is required")
+	}
 	receipts := filepath.Join(root, "attempt-receipts")
 	if err := os.MkdirAll(receipts, 0o755); err != nil {
 		return nil, err
 	}
-	return &Executor{store: store, receiptRoot: receipts, faults: faults}, nil
+	return &Executor{store: store, receiptRoot: receipts, faults: faults, fences: fences}, nil
 }
 
-func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpec, attemptID string) (model.Binding, error) {
+// Execute performs the operation only while the fence names the current lease
+// holder. The gate runs on open, on the recovered-attempt probe path and again
+// immediately before the external effect, so a lease lost mid-attempt cannot
+// produce an effect attributed to a stale generation. The returned binding is
+// stamped with the fence that authorized it.
+func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpec, attemptID string, fence Fence) (model.Binding, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if err := e.checkFence(runID, fence); err != nil {
+		return model.Binding{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return model.Binding{}, err
 	}
-	if record, err := e.Probe(runID, attemptID); err == nil {
+	if record, err := e.Probe(runID, attemptID, fence); err == nil {
 		if record.StepID != step.ID {
 			return model.Binding{}, ErrAttemptConflict
 		}
@@ -102,10 +125,14 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 		return *record.Binding, nil
 	}
 	started := time.Now().UTC()
-	record := model.AttemptRecord{ID: attemptID, RunID: runID, StepID: step.ID, Status: model.StepRunning, StartedAt: started}
+	record := model.AttemptRecord{ID: attemptID, RunID: runID, StepID: step.ID, Status: model.StepRunning, LeaseGeneration: fence.Generation, LeaseOwner: fence.Owner, StartedAt: started}
 	if err := e.faults.Check(runID, step.ID, BeforeEffect); err != nil {
 		record.Status, record.Error, record.EndedAt = model.StepFailed, err.Error(), time.Now().UTC()
 		_ = e.save(record)
+		return model.Binding{}, err
+	}
+	// Re-check immediately before touching the external resource.
+	if err := e.checkFence(runID, fence); err != nil {
 		return model.Binding{}, err
 	}
 	binding, err := e.apply(step.Operation, runID, step.ID, attemptID)
@@ -114,6 +141,7 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 		_ = e.save(record)
 		return model.Binding{}, err
 	}
+	binding.LeaseGeneration, binding.LeaseOwner = fence.Generation, fence.Owner
 	record.Status, record.Binding, record.EndedAt = model.StepSucceeded, &binding, time.Now().UTC()
 	if err := e.save(record); err != nil {
 		return model.Binding{}, err
@@ -121,13 +149,30 @@ func (e *Executor) Execute(ctx context.Context, runID string, step model.StepSpe
 	if err := e.store.Register(binding); err != nil {
 		return model.Binding{}, err
 	}
+	// The effect is durable; validate once more before reporting success so a
+	// generation superseded while the effect ran cannot be acknowledged.
+	if err := e.checkFence(runID, fence); err != nil {
+		return binding, err
+	}
 	if err := e.faults.Check(runID, step.ID, AfterEffect); err != nil {
 		return binding, err
 	}
 	return binding, nil
 }
 
-func (e *Executor) Probe(runID, attemptID string) (model.AttemptRecord, error) {
+func (e *Executor) checkFence(runID string, fence Fence) error {
+	if fence.Generation == 0 || fence.Owner == "" {
+		return errors.New("attempt requires a non-zero lease fence")
+	}
+	return e.fences.Validate(runID, fence)
+}
+
+// Probe reads a persisted attempt receipt, refusing stale fence holders so a
+// superseded worker cannot reconcile or claim another generation's effect.
+func (e *Executor) Probe(runID, attemptID string, fence Fence) (model.AttemptRecord, error) {
+	if err := e.checkFence(runID, fence); err != nil {
+		return model.AttemptRecord{}, err
+	}
 	b, err := os.ReadFile(e.receiptPath(runID, attemptID))
 	if err != nil {
 		return model.AttemptRecord{}, err

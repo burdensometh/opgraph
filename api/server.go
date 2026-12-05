@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"opgraph/model"
+	"opgraph/recovery"
 	"opgraph/scheduler"
 )
 
@@ -127,7 +128,12 @@ func (s *Server) writeEngineError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, scheduler.ErrRunNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, scheduler.ErrRunExists):
+	case errors.Is(err, scheduler.ErrRunExists),
+		errors.Is(err, recovery.ErrLeaseHeld),
+		errors.Is(err, recovery.ErrLeaseFenced),
+		errors.Is(err, recovery.ErrLeaseExpired),
+		errors.Is(err, recovery.ErrLeaseReleased),
+		errors.Is(err, recovery.ErrEventFenced):
 		writeError(w, http.StatusConflict, err)
 	default:
 		writeError(w, http.StatusUnprocessableEntity, err)

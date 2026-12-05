@@ -19,23 +19,30 @@ var (
 	ErrCorruptJournal = errors.New("journal checksum or sequence is invalid")
 	ErrTruncatedTail  = errors.New("journal has a truncated final record")
 	ErrLeaseHeld      = errors.New("run lease is held by another owner")
+	ErrLeaseFenced    = errors.New("stale lease fence: a newer generation owns the run")
+	ErrLeaseExpired   = errors.New("lease fence has expired")
+	ErrLeaseReleased  = errors.New("lease fence was released")
+	ErrEventFenced    = errors.New("journal event uses a stale fence generation")
 )
 
 type Event struct {
-	Seq       uint64          `json:"seq"`
-	RunID     string          `json:"run_id"`
-	Type      string          `json:"type"`
-	StepID    string          `json:"step_id,omitempty"`
-	AttemptID string          `json:"attempt_id,omitempty"`
-	At        time.Time       `json:"at"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	PrevHash  string          `json:"prev_hash,omitempty"`
-	Hash      string          `json:"hash"`
+	Seq        uint64          `json:"seq"`
+	RunID      string          `json:"run_id"`
+	Type       string          `json:"type"`
+	StepID     string          `json:"step_id,omitempty"`
+	AttemptID  string          `json:"attempt_id,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	LeaseOwner string          `json:"lease_owner,omitempty"`
+	At         time.Time       `json:"at"`
+	Data       json.RawMessage `json:"data,omitempty"`
+	PrevHash   string          `json:"prev_hash,omitempty"`
+	Hash       string          `json:"hash"`
 }
 
 type Journal struct {
-	root string
-	mu   sync.Mutex
+	root   string
+	mu     sync.Mutex
+	leases *LeaseStore
 }
 
 func NewJournal(root string) (*Journal, error) {
@@ -45,7 +52,14 @@ func NewJournal(root string) (*Journal, error) {
 	if err := os.MkdirAll(filepath.Join(root, "runs"), 0o755); err != nil {
 		return nil, err
 	}
-	return &Journal{root: root}, nil
+	return &Journal{root: root, leases: NewLeaseStore(root)}, nil
+}
+
+// BindLeaseStore lets the journal validate fence tokens against a shared
+// lease store. Without it, events are still ordered and hash-chained but
+// cannot be checked against live lease ownership.
+func (j *Journal) BindLeaseStore(leases *LeaseStore) {
+	j.leases = leases
 }
 
 func (j *Journal) Root() string               { return j.root }
@@ -67,11 +81,29 @@ func (j *Journal) LoadDefinition(runID string) ([]byte, error) {
 	return os.ReadFile(filepath.Join(j.RunDir(runID), "definition.json"))
 }
 
-func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event, error) {
+// Append writes one hash-chained event under the given fence. A zero fence is
+// only valid for the pre-lease run_created event. Every later event must
+// present the current lease generation: the live lease is validated and the
+// generation must not regress relative to events already persisted. This is
+// the durable guarantee that a superseded holder cannot keep writing
+// terminal state even if it ignores the live lease check.
+func (j *Journal) Append(runID, typ, stepID, attemptID string, data any, fence Fence) (Event, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if strings.TrimSpace(runID) == "" || strings.TrimSpace(typ) == "" {
 		return Event{}, errors.New("run id and event type are required")
+	}
+	if fence.Generation == 0 {
+		if typ != "run_created" {
+			return Event{}, fmt.Errorf("%w: event %q requires a lease fence", ErrEventFenced, typ)
+		}
+	} else {
+		if j.leases == nil {
+			return Event{}, errors.New("journal cannot validate lease fence without a lease store")
+		}
+		if err := j.leases.Validate(runID, fence); err != nil {
+			return Event{}, err
+		}
 	}
 	dir := j.RunDir(runID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -81,6 +113,15 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 	if err != nil && !errors.Is(err, ErrTruncatedTail) {
 		return Event{}, err
 	}
+	var maxGeneration uint64
+	for _, prior := range events {
+		if prior.Generation > maxGeneration {
+			maxGeneration = prior.Generation
+		}
+	}
+	if fence.Generation != 0 && fence.Generation < maxGeneration {
+		return Event{}, fmt.Errorf("%w: generation=%d observed=%d", ErrEventFenced, fence.Generation, maxGeneration)
+	}
 	var prev string
 	if len(events) > 0 {
 		prev = events[len(events)-1].Hash
@@ -89,7 +130,7 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 	if err != nil {
 		return Event{}, err
 	}
-	e := Event{Seq: uint64(len(events) + 1), RunID: runID, Type: typ, StepID: stepID, AttemptID: attemptID, At: time.Now().UTC(), Data: raw, PrevHash: prev}
+	e := Event{Seq: uint64(len(events) + 1), RunID: runID, Type: typ, StepID: stepID, AttemptID: attemptID, Generation: fence.Generation, LeaseOwner: fence.Owner, At: time.Now().UTC(), Data: raw, PrevHash: prev}
 	e.Hash = hashEvent(e)
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -110,6 +151,38 @@ func (j *Journal) Append(runID, typ, stepID, attemptID string, data any) (Event,
 		return Event{}, closeErr
 	}
 	return e, nil
+}
+
+// VerifyFences replays a run and proves every post-creation event carries a
+// non-zero, monotonically non-decreasing fence generation attributed to a
+// named owner. It is the offline audit counterpart to the live Append gate.
+func (j *Journal) VerifyFences(runID string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	events, err := j.replayUnlocked(runID, false)
+	if err != nil {
+		return err
+	}
+	var maxGeneration uint64
+	for _, e := range events {
+		if e.Type == "run_created" {
+			if e.Generation != 0 {
+				return fmt.Errorf("%w: run_created must not carry a fence (record %d)", ErrEventFenced, e.Seq)
+			}
+			continue
+		}
+		if e.Generation == 0 {
+			return fmt.Errorf("%w: event %q at record %d has no fence generation", ErrEventFenced, e.Type, e.Seq)
+		}
+		if e.LeaseOwner == "" {
+			return fmt.Errorf("%w: event %q at record %d has no lease owner", ErrEventFenced, e.Type, e.Seq)
+		}
+		if e.Generation < maxGeneration {
+			return fmt.Errorf("%w: event %q at record %d regresses to generation %d (observed %d)", ErrEventFenced, e.Type, e.Seq, e.Generation, maxGeneration)
+		}
+		maxGeneration = e.Generation
+	}
+	return nil
 }
 
 func (j *Journal) Replay(runID string) ([]Event, error) {
