@@ -26,7 +26,16 @@ The HTTP API supports creating, executing, resuming and inspecting runs. `GET /e
 
 ## Recovery model
 
-The executor persists an attempt receipt immediately after the effect. The scheduler appends `effect_applied` afterwards. If execution stops between those boundaries, the next resume probes the same attempt identity, appends `effect_reconciled`, and never repeats the effect. A per-run generation lease fences concurrent resumers. The journal rejects broken sequence/hash chains and reports a truncated tail separately from interior corruption.
+Every attempt has a stable identity and a two-phase receipt. Before touching any resource the executor persists an `intent` receipt (with an operation fingerprint and, for appends, a hash of the pre-append content); after the effect it upgrades the same receipt to `completed` with the ownership binding. The scheduler only appends `effect_applied` once the completed receipt is durable.
+
+On resume the executor adjudicates each in-flight attempt by its stable identity and never silently replays an effect:
+
+- **completed receipt** – the current resource is verified against the recorded digest and the effect is adopted (`effect_reconciled`) without re-execution.
+- **intent receipt with a matching dangling effect** – the physical resource proves the effect already landed (exact content for writes, exact fragment at the recorded offset for appends), so it is adopted under the same attempt ID.
+- **intent receipt with no effect** – the resource genuinely never changed, so the attempt is re-executed once. A terminal pre-effect failure instead closes that identity; the scheduler starts a fresh attempt and links both IDs through `step_started.replaced_attempt`.
+- **damaged or conflicting effect** – a tampered resource, a foreign writer, a lost pre-append prefix or a corrupt receipt cannot be explained by the attempt. The step stops in `manual_resolution` with a `step_manual_intervention` event carrying the reason, the conflicting resource is left untouched, and independent branches keep progressing.
+
+Each `effect_reconciled` event embeds a recovery note (outcome, reason, attempt ID and any replaced attempt), so the original attempt and its recovery result stay linked by independently inspectable evidence. A per-run generation lease fences concurrent resumers. The journal rejects broken sequence/hash chains and reports a truncated tail separately from interior corruption.
 
 ## Repository layout
 

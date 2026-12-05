@@ -15,6 +15,14 @@ type createdData struct {
 	DefinitionHash string `json:"definition_hash"`
 }
 
+// reconcileData embeds the binding alongside the recovery note so the
+// effect_reconciled event still projects as a binding while carrying the
+// original-attempt to recovery-outcome evidence.
+type reconcileData struct {
+	model.Binding
+	Recovery model.RecoveryNote `json:"recovery"`
+}
+
 func project(runID string, g *workflow.Graph, events []recovery.Event, definitionHash string) (*model.RunState, error) {
 	now := time.Now().UTC()
 	state := &model.RunState{ID: runID, DefinitionID: g.Definition.ID, DefinitionHash: definitionHash, Status: model.RunPending, Steps: map[string]*model.StepState{}, CreatedAt: now, UpdatedAt: now}
@@ -60,6 +68,17 @@ func project(runID string, g *workflow.Graph, events []recovery.Event, definitio
 			step.Error = data.Error
 		case "step_skipped":
 			state.Steps[event.StepID].Status = model.StepSkipped
+		case "step_manual_intervention":
+			step := state.Steps[event.StepID]
+			step.Status = model.StepManual
+			state.Status = model.RunManual
+			var data struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(event.Data, &data)
+			if data.Error != "" {
+				step.Error = data.Error
+			}
 		case "run_compensating":
 			state.Status = model.RunCompensating
 		case "compensation_started":
