@@ -31,6 +31,8 @@ func New(engine *scheduler.Engine, logger *slog.Logger) *Server {
 	s.mux.HandleFunc("GET /v1/runs/{runID}/events", s.events)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/artifacts", s.artifacts)
 	s.mux.HandleFunc("GET /v1/runs/{runID}/compensations", s.compensations)
+	s.mux.HandleFunc("GET /v1/runs/{runID}/receipt", s.receipt)
+	s.mux.HandleFunc("GET /v1/runs/{runID}/settlement", s.receipt)
 	return s
 }
 
@@ -121,6 +123,15 @@ func (s *Server) compensations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+}
+
+func (s *Server) receipt(w http.ResponseWriter, r *http.Request) {
+	receipt, err := s.engine.Receipt(r.PathValue("runID"))
+	if err != nil {
+		s.writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, receipt)
 }
 
 func (s *Server) writeEngineError(w http.ResponseWriter, err error) {

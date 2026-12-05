@@ -144,10 +144,45 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		if stepState.Status == model.StepSucceeded || stepState.Status == model.StepCompensated || stepState.Status == model.StepManual || stepState.Status == model.StepSkipped {
 			continue
 		}
+		// A recorded failure anchor is revisited on resume. Reconcile its
+		// failed-chain closure idempotently instead of treating the anchor as
+		// blocked by its own compensated ancestors and rewriting it to
+		// "skipped". The anchor remains classified as failed in the receipt.
+		if stepState.Status == model.StepFailed {
+			var recoveredManual bool
+			state, recoveredManual, err = e.reconcileCompensation(runID, g, state, stepID)
+			if err != nil {
+				return state, err
+			}
+			if recoveredManual {
+				manual = true
+			}
+			continue
+		}
+		// A compensation that started but was not acknowledged (process stop
+		// between the effect and its journal completion) is finished here.
+		// reconcileCompensation never redeems a receipt that already exists.
+		if stepState.Status == model.StepCompensating {
+			anchor := state.FailureStep
+			if anchor == "" {
+				anchor = stepID
+			}
+			var recoveredManual bool
+			state, recoveredManual, err = e.reconcileCompensation(runID, g, state, anchor)
+			if err != nil {
+				return state, err
+			}
+			if recoveredManual {
+				manual = true
+			}
+			continue
+		}
 		spec, _ := g.Step(stepID)
 		ready, blocked := dependencies(state, spec)
 		if blocked {
-			_, _ = e.journal.Append(runID, "step_skipped", stepID, "", map[string]string{"reason": "dependency did not succeed"})
+			if _, err := e.journal.Append(runID, "step_skipped", stepID, "", map[string]string{"reason": "dependency did not succeed"}); err != nil {
+				return nil, err
+			}
 			state, _ = e.State(runID)
 			continue
 		}
@@ -181,29 +216,21 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		}
 		if execErr != nil {
 			hadFailure = true
-			_, _ = e.journal.Append(runID, "step_failed", stepID, attemptID, map[string]string{"error": execErr.Error()})
+			if _, err := e.journal.Append(runID, "step_failed", stepID, attemptID, map[string]string{"error": execErr.Error()}); err != nil {
+				return nil, err
+			}
 			state, _ = e.State(runID)
 			if _, err := e.journal.Append(runID, "run_compensating", "", "", map[string]string{"failed_step": stepID}); err != nil {
 				return nil, err
 			}
-			for _, compensateID := range compensation.Plan(g, state, stepID) {
-				candidate := state.Steps[compensateID]
-				if candidate == nil || candidate.Binding == nil {
-					continue
-				}
-				_, _ = e.journal.Append(runID, "compensation_started", compensateID, candidate.AttemptID, nil)
-				receipt, compErr := e.compensator.Apply(*candidate.Binding)
-				if errors.Is(compErr, compensation.ErrManualResolution) {
-					manual = true
-					_, _ = e.journal.Append(runID, "compensation_manual", compensateID, candidate.AttemptID, receipt)
-					continue
-				}
-				if compErr != nil {
-					return e.State(runID)
-				}
-				_, _ = e.journal.Append(runID, "compensation_completed", compensateID, candidate.AttemptID, receipt)
+			var compensationManual bool
+			state, compensationManual, err = e.reconcileCompensation(runID, g, state, stepID)
+			if err != nil {
+				return state, err
 			}
-			state, _ = e.State(runID)
+			if compensationManual {
+				manual = true
+			}
 			continue
 		}
 		if _, err := e.journal.Append(runID, "effect_applied", stepID, attemptID, binding); err != nil {
@@ -214,17 +241,104 @@ func (e *Engine) execute(ctx context.Context, runID string, resume bool) (*model
 		}
 		state, _ = e.State(runID)
 	}
-	if manual {
+	switch {
+	case manual:
 		_, err = e.journal.Append(runID, "run_failed", "", "", map[string]string{"reason": "manual compensation required"})
-	} else if hadFailure || state.FailureStep != "" {
+	case state.Status == model.RunManual:
+		// Manual resolution was already recorded by an earlier recovery;
+		// repeated resume must not append another settlement marker.
+	case state.Status == model.RunCompensated:
+		// The run already carries its run_compensated settlement marker and
+		// all compensations are settled; this recovery pass only verified it.
+	case hadFailure || state.Status == model.RunCompensating:
+		// A new failure was handled this pass, or a compensation chain was
+		// interrupted (status still compensating) and just finished.
 		_, err = e.journal.Append(runID, "run_compensated", "", "", nil)
-	} else {
+	default:
 		_, err = e.journal.Append(runID, "run_completed", "", "", nil)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return e.State(runID)
+}
+
+// reconcileCompensation applies the reverse-dependency compensation plan for
+// failedStep. It is the single compensation entry point used by the initial
+// failure handling and by every later recovery pass. It is idempotent:
+//   - nodes already projected as compensated or manual are skipped;
+//   - a durable compensation receipt means the redemption already happened,
+//     so only the missing journal acknowledgement is re-appended;
+//   - Manager.Apply additionally deduplicates by (run, attempt) identity.
+//
+// Returns the refreshed state and whether any node requires manual resolution.
+func (e *Engine) reconcileCompensation(runID string, g *workflow.Graph, state *model.RunState, failedStep string) (*model.RunState, bool, error) {
+	if failedStep == "" {
+		return state, false, nil
+	}
+	plan := compensation.Plan(g, state, failedStep)
+	manual := false
+	for _, compensateID := range plan {
+		candidate := state.Steps[compensateID]
+		if candidate == nil || candidate.Binding == nil {
+			continue
+		}
+		if candidate.Status == model.StepCompensated || candidate.Status == model.StepManual {
+			continue
+		}
+		// Durable receipt fence: the compensation was already redeemed (the
+		// receipt is written atomically before the journal completion event).
+		if receipt, getErr := e.compensator.Get(runID, candidate.AttemptID); getErr == nil {
+			if receipt.Outcome == "manual_resolution" {
+				manual = true
+				if candidate.Status != model.StepManual {
+					if _, err := e.journal.Append(runID, "compensation_manual", compensateID, candidate.AttemptID, receipt); err != nil {
+						return state, manual, err
+					}
+				}
+			} else if candidate.Status != model.StepCompensated {
+				if _, err := e.journal.Append(runID, "compensation_completed", compensateID, candidate.AttemptID, receipt); err != nil {
+					return state, manual, err
+				}
+			}
+			var refreshErr error
+			state, refreshErr = e.State(runID)
+			if refreshErr != nil {
+				return state, manual, refreshErr
+			}
+			continue
+		}
+		if candidate.Status != model.StepCompensating {
+			if _, err := e.journal.Append(runID, "compensation_started", compensateID, candidate.AttemptID, nil); err != nil {
+				return state, manual, err
+			}
+		}
+		receipt, compErr := e.compensator.Apply(*candidate.Binding)
+		if errors.Is(compErr, compensation.ErrManualResolution) {
+			manual = true
+			if _, err := e.journal.Append(runID, "compensation_manual", compensateID, candidate.AttemptID, receipt); err != nil {
+				return state, manual, err
+			}
+			var refreshErr error
+			state, refreshErr = e.State(runID)
+			if refreshErr != nil {
+				return state, manual, refreshErr
+			}
+			continue
+		}
+		if compErr != nil {
+			return state, manual, compErr
+		}
+		if _, err := e.journal.Append(runID, "compensation_completed", compensateID, candidate.AttemptID, receipt); err != nil {
+			return state, manual, err
+		}
+		var refreshErr error
+		state, refreshErr = e.State(runID)
+		if refreshErr != nil {
+			return state, manual, refreshErr
+		}
+	}
+	return state, manual, nil
 }
 
 func dependencies(state *model.RunState, spec model.StepSpec) (ready, blocked bool) {
@@ -251,7 +365,16 @@ func (e *Engine) State(runID string) (*model.RunState, error) {
 	if err != nil {
 		return nil, err
 	}
-	return project(runID, g, events, hash)
+	state, err := project(runID, g, events, hash)
+	if err != nil {
+		return nil, err
+	}
+	receipts, err := e.compensator.List(runID)
+	if err != nil {
+		return nil, err
+	}
+	state.Receipt = BuildReceipt(runID, g, state, events, receipts)
+	return state, nil
 }
 
 func (e *Engine) Events(runID string) ([]recovery.Event, error)  { return e.journal.Replay(runID) }

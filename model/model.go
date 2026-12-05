@@ -107,6 +107,10 @@ type RunState struct {
 	Status         RunStatus             `json:"status"`
 	Steps          map[string]*StepState `json:"steps"`
 	FailureStep    string                `json:"failure_step,omitempty"`
-	CreatedAt      time.Time             `json:"created_at"`
-	UpdatedAt      time.Time             `json:"updated_at"`
+	// Receipt is the derived final settlement receipt (retained/skipped/
+	// compensated classification). It is populated by the scheduler on every
+	// state projection and omitted by constructors that only return raw state.
+	Receipt   *RunReceipt `json:"receipt,omitempty"`
+	CreatedAt time.Time   `json:"created_at"`
+	UpdatedAt time.Time   `json:"updated_at"`
 }

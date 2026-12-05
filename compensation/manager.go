@@ -35,8 +35,14 @@ func New(root string, store *artifacts.Store) (*Manager, error) {
 	return &Manager{store: store, root: receipts}, nil
 }
 
-// Plan returns only succeeded ancestors of the failed step. Successful independent
-// branches remain intact and can be inspected or resumed separately.
+// Plan returns the compensation order for the failed step's chain. Only
+// ancestors of the failed step (plus the failed step itself when its own
+// effect bound a resource) are eligible; successful independent branches are
+// excluded and remain intact. The order is reverse topological order of the
+// dependency graph, i.e. descendants are compensated before their ancestors.
+// A step already in the compensating state is included so a recovery pass can
+// finish an interrupted redemption; Apply and the journal fences make the
+// operation idempotent.
 func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string {
 	eligible := g.Ancestors(failedStep)
 	if current := state.Steps[failedStep]; current != nil && current.Binding != nil {
@@ -45,7 +51,10 @@ func Plan(g *workflow.Graph, state *model.RunState, failedStep string) []string 
 	result := make([]string, 0)
 	for _, id := range g.ReverseTopological() {
 		step := state.Steps[id]
-		if eligible[id] && step != nil && step.Binding != nil && (step.Status == model.StepSucceeded || step.Status == model.StepFailed) {
+		if eligible[id] && step != nil && step.Binding != nil &&
+			(step.Status == model.StepSucceeded ||
+				step.Status == model.StepFailed ||
+				step.Status == model.StepCompensating) {
 			result = append(result, id)
 		}
 	}
